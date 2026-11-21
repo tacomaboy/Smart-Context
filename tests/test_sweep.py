@@ -50,7 +50,7 @@ class FakeLocal:
     def __init__(self, *args, **kwargs) -> None:
         pass
 
-    async def select_chunks(self, task, chunks, keep_at_least=1):
+    async def select_chunks(self, task, chunks, keep_at_least=1, source=""):
         return LocalDecision(keep=[0], model="fake")
 
     async def available(self):

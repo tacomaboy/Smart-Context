@@ -1,7 +1,10 @@
-"""Anthropic-API-compatible reverse proxy.
+"""Anthropic-API-compatible reverse proxy, plus Codex's Responses API.
 
 Point ``ANTHROPIC_BASE_URL`` at this and every Claude API client -- Claude Code,
-the SDKs, the ``ant`` CLI -- routes through it.
+the SDKs, the ``ant`` CLI -- routes through it. Codex reaches it through a
+``model_providers`` entry whose ``base_url`` is ``http://127.0.0.1:4711/codex``
+(``requires_openai_auth = true``, ``supports_websockets = false``): its
+``/codex/*`` requests forward to the ChatGPT backend with their own auth.
 
 Two properties the whole design hangs on:
 
@@ -30,9 +33,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from .config import Settings
 from .local_model import LocalModel
-from .pruner import Pruner, estimate_payload_tokens
+from .pruner import Pruner, estimate_payload_tokens, estimate_responses_tokens
 from .real_usage import RealUsageClient
-from .store import Store, session_key_for
+from .store import Store, session_key_for, session_key_for_responses
 from .tokens import estimate_tokens, relative_input_cost, usage_summary
 
 log = logging.getLogger("smartcontext.proxy")
@@ -104,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model=settings.local_model,
         base=settings.ollama_base,
         timeout_s=settings.local_timeout_s,
+        num_ctx=settings.local_num_ctx,
     )
     app.state.pruner = Pruner(settings, app.state.store, app.state.local)
     app.state.client = httpx.AsyncClient(
@@ -128,6 +132,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/_smartcontext/stats")
     async def stats() -> dict[str, Any]:
         return app.state.store.stats()
+
+    @app.get("/_smartcontext/savings-estimate")
+    async def savings_estimate() -> dict[str, Any]:
+        """What trimming would save, for the dashboard's projection.
+
+        Joins two offline results: ``tools/savings_estimate.py`` (share of real
+        usage saved at each cut rate, replayed from session history) and
+        ``tools/keepbench.py`` (the cut rate each local model actually achieves
+        without losing the answer). Either may be missing until it is run.
+        """
+        results = settings.data_dir / "results"
+
+        def load(name: str) -> Any:
+            try:
+                return json.loads((results / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+
+        bench = load("keepbench.json")
+        return {
+            "local_model": settings.local_model,
+            "mode": settings.mode,
+            "savings": load("savings.json"),
+            "keepbench": bench.get("summary") if isinstance(bench, dict) else None,
+        }
+
+    @app.get("/_smartcontext/rate-limits")
+    async def rate_limits(limit: int = 500, provider: str | None = None) -> list[dict[str, Any]]:
+        """Recorded upstream rate-limit headers, oldest first, with parsed windows.
+
+        For Claude subscription traffic these are the plan's own utilization
+        figures per window -- the live gauge Anthropic otherwise only shows
+        inside its apps. They refresh only when traffic passes through here.
+        """
+        rows = app.state.store.rate_limits(limit=max(1, min(limit, 5000)), provider=provider)
+        for row in rows:
+            row["windows"] = parse_unified_windows(row["headers"])
+        return rows
 
     @app.get("/_smartcontext/config")
     async def config() -> dict[str, Any]:
@@ -336,6 +378,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             retry_original_body=retry_original_body,
         )
 
+    @app.post("/codex/responses")
+    async def codex_responses(request: Request) -> Response:
+        raw = await request.body()
+        started = time.perf_counter()
+
+        payload: dict[str, Any] | None = None
+        # A compressed body is opaque to us; forward it as-is (fail open).
+        if not request.headers.get("content-encoding"):
+            try:
+                parsed = json.loads(raw)
+                payload = parsed if isinstance(parsed, dict) else None
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = None
+
+        if payload is None:
+            # Codex always streams; relaying as a stream is correct either way.
+            return await _forward(app, request, raw, streaming=True, record=None, usage_kind="responses")
+
+        session_key = session_key_for_responses(payload)
+        if settings.capture:
+            _capture_payload(settings, session_key, payload)
+        streaming = bool(payload.get("stream"))
+        latest = _latest_responses_user_text(payload)
+        record: dict[str, Any] = {
+            "ts": time.time(),
+            "session_key": session_key,
+            "model": payload.get("model"),
+            "mode": settings.mode,
+            "streaming": int(streaming),
+            "est_tokens_before": estimate_responses_tokens(payload),
+            "est_tokens_after": None,
+            "blocks_filtered": 0,
+            "local_model_used": 0,
+            "note": "codex",
+            "latest_user_turn": latest["text"] if latest else None,
+            "latest_user_message_index": latest["index"] if latest else None,
+            "latest_user_text_block_index": None,
+            "tool_trim_tokens_saved_est": 0,
+        }
+
+        body = raw
+        if settings.mode == "prune":
+            try:
+                result = await app.state.pruner.prune_responses(payload, session_key)
+                record["est_tokens_after"] = result.est_after
+                record["blocks_filtered"] = result.blocks_filtered
+                record["local_model_used"] = int(result.local_model_used)
+                record["prune_details"] = result.details
+                if result.note:
+                    record["note"] = f"codex | {result.note}"
+                if result.modified:
+                    body = json.dumps(result.payload, separators=(",", ":")).encode("utf-8")
+            except Exception as exc:  # noqa: BLE001 - never break the request
+                log.exception("codex pruning failed; forwarding original request")
+                record["note"] = f"codex | prune error, passed through: {exc}"
+        else:
+            record["est_tokens_after"] = record["est_tokens_before"]
+            record["note"] = "codex | shadow mode: measured only"
+
+        record["latency_local_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        return await _forward(
+            app, request, body, streaming=streaming, record=record, usage_kind="responses"
+        )
+
     @app.api_route(
         "/{path:path}",
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
@@ -345,6 +451,77 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await _forward(app, request, raw, streaming=False, record=None)
 
     return app
+
+
+def _is_codex_path(path: str) -> bool:
+    return path == "/codex" or path.startswith("/codex/")
+
+
+def _latest_responses_user_text(payload: dict[str, Any], limit: int = 1600) -> dict[str, Any] | None:
+    """Preview and index of the newest user message in a Responses ``input``."""
+    items = payload.get("input")
+    if not isinstance(items, list):
+        return None
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") != "user":
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        else:
+            continue
+        return {"text": text[:limit], "index": index}
+    return None
+
+
+_UNIFIED_WINDOW = re.compile(r"^anthropic-ratelimit-unified-([a-z0-9_]+)-(utilization|reset|status)$")
+
+
+def parse_unified_windows(headers: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Group ``anthropic-ratelimit-unified-<window>-<field>`` headers by window.
+
+    ``utilization`` is a 0-1 fraction of the window used; ``reset`` becomes
+    ``resets_at`` in epoch milliseconds.
+    """
+    windows: dict[str, dict[str, Any]] = {}
+    for name, value in headers.items():
+        match = _UNIFIED_WINDOW.match(name.lower())
+        if not match:
+            continue
+        window, field_name = match.groups()
+        entry = windows.setdefault(window, {})
+        if field_name == "utilization":
+            try:
+                entry["utilization"] = float(value)
+            except ValueError:
+                pass
+        elif field_name == "reset":
+            try:
+                number = float(value)
+                entry["resets_at"] = int(number * 1000 if number < 1e12 else number)
+            except ValueError:
+                entry["reset_raw"] = value
+        else:
+            entry["status"] = value
+    return windows
+
+
+def _capture_rate_limits(store: Store, headers: httpx.Headers) -> None:
+    """Keep the upstream's rate-limit headers. Diagnostic: never load-bearing."""
+    try:
+        found = {
+            k.lower(): v for k, v in headers.items() if k.lower().startswith("anthropic-ratelimit-")
+        }
+        if found:
+            store.log_rate_limit("anthropic", found)
+    except Exception:  # noqa: BLE001
+        log.exception("failed to record rate-limit headers")
 
 
 def _latest_user_turn_info(payload: dict[str, Any], limit: int = 1600) -> dict[str, Any] | None:
@@ -538,18 +715,20 @@ async def _forward(
     streaming: bool,
     record: dict[str, Any] | None,
     retry_original_body: bytes | None = None,
+    usage_kind: str = "anthropic",
 ) -> Response:
     settings: Settings = app.state.settings
     client: httpx.AsyncClient = app.state.client
     store: Store = app.state.store
 
-    url = f"{settings.upstream}{request.url.path}"
+    base = settings.codex_upstream if _is_codex_path(request.url.path) else settings.upstream
+    url = f"{base}{request.url.path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
     headers = _outbound_headers(request)
 
     if streaming:
-        return await _forward_streaming(client, store, request, url, headers, body, record)
+        return await _forward_streaming(client, store, request, url, headers, body, record, usage_kind)
 
     try:
         resp = await client.request(request.method, url, headers=headers, content=body)
@@ -579,9 +758,10 @@ async def _forward(
             if record is not None:
                 record["note"] = f"{record.get('note', '')} | full-tools retry failed: {exc}".strip(" |")
 
+    _capture_rate_limits(store, resp.headers)
     if record is not None:
         record["status"] = resp.status_code
-        _record_usage_from_json(record, resp.content)
+        _record_usage_from_json(record, resp.content, usage_kind)
         store.log_request(record)
 
     return Response(
@@ -626,39 +806,65 @@ async def _forward_streaming(
     headers: dict[str, str],
     body: bytes,
     record: dict[str, Any] | None,
+    usage_kind: str = "anthropic",
 ):
-    """Relay SSE untouched, sniffing usage off a copy as it passes."""
+    """Relay the upstream response byte-for-byte, sniffing usage off a copy.
+
+    The upstream is contacted *before* the response starts, so the client gets
+    the upstream's real status and headers. Answering 200 regardless would
+    hide a 429 or 529 from the client's retry logic, and dropping the headers
+    would strip the rate-limit figures both Claude Code and Codex read.
+    """
     seen: dict[str, Any] = {}
+    upstream_request = client.build_request(request.method, url, headers=headers, content=body)
+    try:
+        resp = await client.send(upstream_request, stream=True)
+    except httpx.HTTPError as exc:
+        log.error("upstream stream failed: %s", exc)
+        if record is not None:
+            record["status"] = 502
+            record["note"] = f"{record.get('note', '')} | upstream error: {exc}".strip(" |")
+            store.log_request(record)
+        return JSONResponse(
+            status_code=502,
+            content={"type": "error", "error": {"type": "api_error", "message": f"upstream unreachable: {exc}"}},
+        )
+
+    _capture_rate_limits(store, resp.headers)
 
     async def stream():
-        status = 200
+        status = resp.status_code
+        pending = b""
         try:
-            async with client.stream(
-                request.method, url, headers=headers, content=body
-            ) as resp:
-                status = resp.status_code
-                async for raw_line in resp.aiter_lines():
-                    if raw_line.startswith("data:"):
-                        _sniff_usage(raw_line[5:].strip(), seen)
-                    # aiter_lines strips the newline; SSE framing needs it back.
-                    yield (raw_line + "\n").encode("utf-8")
+            async for chunk in resp.aiter_bytes():
+                yield chunk
+                pending += chunk
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    if line.startswith(b"data:"):
+                        _sniff_usage(line[5:].strip().decode("utf-8", "replace"), seen)
         except httpx.HTTPError as exc:
-            log.error("upstream stream failed: %s", exc)
+            log.error("upstream stream failed mid-response: %s", exc)
             status = 502
             payload = json.dumps(
                 {"type": "error", "error": {"type": "api_error", "message": str(exc)}}
             )
             yield f"event: error\ndata: {payload}\n\n".encode("utf-8")
         finally:
+            await resp.aclose()
             if record is not None:
                 record["status"] = status
-                _apply_usage(record, seen)
+                if usage_kind == "responses":
+                    _apply_responses_usage(record, seen)
+                else:
+                    _apply_usage(record, seen)
                 store.log_request(record)
 
     return StreamingResponse(
         stream(),
-        media_type="text/event-stream",
-        headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        status_code=resp.status_code,
+        headers=_inbound_headers(resp),
+        media_type=resp.headers.get("content-type"),
     )
 
 
@@ -680,19 +886,57 @@ def _sniff_usage(data: str, seen: dict[str, Any]) -> None:
     usage = event.get("usage")
     if usage is None and isinstance(event.get("message"), dict):
         usage = event["message"].get("usage")
+    # Responses API: `response.completed` carries usage under `response`.
+    if usage is None and isinstance(event.get("response"), dict):
+        usage = event["response"].get("usage")
     if isinstance(usage, dict):
         for key, value in usage.items():
             if isinstance(value, int) and value:
                 seen[key] = value
+            elif isinstance(value, dict):
+                # e.g. input_tokens_details.cached_tokens
+                for inner, inner_value in value.items():
+                    if isinstance(inner_value, int) and inner_value:
+                        seen[f"{key}.{inner}"] = inner_value
 
 
-def _record_usage_from_json(record: dict[str, Any], content: bytes) -> None:
+def _record_usage_from_json(record: dict[str, Any], content: bytes, usage_kind: str = "anthropic") -> None:
     try:
         parsed = json.loads(content)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return
     if isinstance(parsed, dict):
-        _apply_usage(record, parsed.get("usage") or {})
+        if usage_kind == "responses":
+            _apply_responses_usage(record, parsed.get("usage") or {})
+        else:
+            _apply_usage(record, parsed.get("usage") or {})
+
+
+def _usage_detail(usage: dict[str, Any], outer: str, inner: str) -> int:
+    flat = usage.get(f"{outer}.{inner}")
+    if isinstance(flat, int):
+        return flat
+    nested = usage.get(outer)
+    if isinstance(nested, dict) and isinstance(nested.get(inner), int):
+        return nested[inner]
+    return 0
+
+
+def _apply_responses_usage(record: dict[str, Any], usage: dict[str, Any]) -> None:
+    """Responses usage nests cached input inside input_tokens; split it out."""
+    total_in = int(usage.get("input_tokens") or 0)
+    cached = _usage_detail(usage, "input_tokens_details", "cached_tokens")
+    summary = {
+        "input_tokens": max(0, total_in - cached),
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": int(usage.get("output_tokens") or 0),
+    }
+    record["input_tokens"] = summary["input_tokens"]
+    record["cache_read_tokens"] = summary["cache_read_input_tokens"]
+    record["cache_write_tokens"] = 0
+    record["output_tokens"] = summary["output_tokens"]
+    record["relative_input_cost"] = round(relative_input_cost(summary), 2)
 
 
 def _apply_usage(record: dict[str, Any], usage: dict[str, Any]) -> None:

@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
+# Where Codex sends ChatGPT-plan traffic. Codex appends `/codex/...` to its
+# provider base URL, so `/codex/responses` arriving here forwards to
+# `<this>/codex/responses`.
+DEFAULT_CODEX_UPSTREAM = "https://chatgpt.com/backend-api"
 
 # Ollama's real port; 4700 is the local usage dashboard that proxies to it.
 OLLAMA_PORTS = ("http://localhost:4700", "http://localhost:11434")
@@ -40,6 +44,7 @@ class Settings:
 
     mode: str = "prune"
     upstream: str = DEFAULT_UPSTREAM
+    codex_upstream: str = DEFAULT_CODEX_UPSTREAM
     host: str = "127.0.0.1"
     port: int = 4711
 
@@ -52,7 +57,10 @@ class Settings:
     chunk_chars: int = 900
 
     local_model: str = "gemma3:12b"
+    # A model that spills into system RAM is slower but may judge better;
+    # SMARTCONTEXT_LOCAL_TIMEOUT_S trades latency for that.
     local_timeout_s: float = 20.0
+    local_num_ctx: int = 32768
     ollama_base: str | None = None
 
     # Admin API key (sk-ant-admin01-...) for the real Usage & Cost Admin API --
@@ -81,6 +89,12 @@ class Settings:
     #             `relative_input_cost` in `smart-context stats` to judge it.
     scan_scope: str = "tail"
 
+    # Off by default: plain `text` blocks in a user turn are the user's own
+    # prompt, pasted material, and client-injected instructions (CLAUDE.md,
+    # system reminders). Letting the local model elide those can cut the very
+    # task being asked. Tool results are the target; this widens it on purpose.
+    filter_text_blocks: bool = False
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "context.db"
@@ -94,12 +108,15 @@ class Settings:
         return cls(
             mode=os.environ.get("SMARTCONTEXT_MODE", "prune").strip().lower(),
             upstream=os.environ.get("SMARTCONTEXT_UPSTREAM", DEFAULT_UPSTREAM).rstrip("/"),
+            codex_upstream=os.environ.get("SMARTCONTEXT_CODEX_UPSTREAM", DEFAULT_CODEX_UPSTREAM).rstrip("/"),
             host=os.environ.get("SMARTCONTEXT_HOST", "127.0.0.1"),
             port=_env_int("SMARTCONTEXT_PORT", 4711),
             min_block_chars=_env_int("SMARTCONTEXT_MIN_BLOCK_CHARS", 0),
             keep_budget_chars=_env_int("SMARTCONTEXT_KEEP_BUDGET_CHARS", 1500),
             chunk_chars=_env_int("SMARTCONTEXT_CHUNK_CHARS", 900),
             local_model=os.environ.get("SMARTCONTEXT_LOCAL_MODEL", "gemma3:12b"),
+            local_timeout_s=float(_env_int("SMARTCONTEXT_LOCAL_TIMEOUT_S", 20)),
+            local_num_ctx=_env_int("SMARTCONTEXT_LOCAL_NUM_CTX", 32768),
             ollama_base=os.environ.get("SMARTCONTEXT_OLLAMA_BASE") or None,
             # Ecosystem-standard name as fallback, so a key already exported
             # for other Anthropic tooling (e.g. the cookbook examples) just works.
@@ -113,13 +130,15 @@ class Settings:
             max_tools=_env_int("SMARTCONTEXT_MAX_TOOLS", 64),
             trim_tools_retry_missing=_env_bool("SMARTCONTEXT_TRIM_TOOLS_RETRY_MISSING", True),
             scan_scope=os.environ.get("SMARTCONTEXT_SCAN_SCOPE", "tail").strip().lower(),
+            filter_text_blocks=_env_bool("SMARTCONTEXT_FILTER_TEXT_BLOCKS", False),
         )
 
     def validate(self) -> None:
         if self.mode not in {"shadow", "prune"}:
             raise ValueError(f"SMARTCONTEXT_MODE must be 'shadow' or 'prune', got {self.mode!r}")
-        if self.upstream.rstrip("/").startswith(f"http://{self.host}:{self.port}"):
-            raise ValueError("upstream points back at this proxy -- that would loop forever")
+        for name, url in (("upstream", self.upstream), ("codex upstream", self.codex_upstream)):
+            if url.rstrip("/").startswith(f"http://{self.host}:{self.port}"):
+                raise ValueError(f"{name} points back at this proxy -- that would loop forever")
         if self.max_tools < 1:
             raise ValueError("SMARTCONTEXT_MAX_TOOLS must be >= 1")
         if self.scan_scope not in {"tail", "full"}:

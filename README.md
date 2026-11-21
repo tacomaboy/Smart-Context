@@ -8,8 +8,10 @@ store that Claude can query back through MCP.
 Point `ANTHROPIC_BASE_URL` at it and every Claude API client routes through it —
 Claude Code, the SDKs, the `ant` CLI.
 
-In practice, this means terminal/CLI clients that let you set an Anthropic base
-URL are supported. Claude Desktop app sessions are not.
+In practice: the Claude Code CLI (including headless subagents launched from a
+desktop session with `tools/claude-sc.ps1`) and Codex through a provider entry.
+Sessions in the Claude desktop app's Code tab are not: the app pins them to
+`https://api.anthropic.com`.
 
 ## Who this is for
 
@@ -23,12 +25,8 @@ URL are supported. Claude Desktop app sessions are not.
 It is not for GitHub Copilot. Copilot does not expose the Anthropic base-URL
 hook this proxy depends on.
 
-It also is not for Claude Desktop. Claude Desktop talks to Claude's own
-backend rather than letting you point it at a custom Anthropic base URL, so
-there is nothing for this proxy to intercept there.
-
-If you use Claude Code, run it in a terminal environment where you control
-`ANTHROPIC_BASE_URL`.
+It is not for plain chat in the Claude desktop app or on claude.ai: those talk
+to Claude's own backend, so there is nothing for this proxy to intercept.
 
 ## Open source and contributions
 
@@ -62,10 +60,12 @@ request, where content is new and appending is free.
 
 ## How it works
 
-1. **Ingress filtering.** Only the newest turn is touched, and only
+1. **Ingress filtering.** Only the newest turn is newly judged, and only
    `tool_result` blocks over a size threshold — file dumps, ripgrep output,
    build logs. These are new content that has never been cached, so filtering
-   them invalidates nothing.
+   them invalidates nothing. Plain `text` blocks (the user's own prompt,
+   pasted material, injected instructions such as CLAUDE.md) are left alone
+   unless `SMARTCONTEXT_FILTER_TEXT_BLOCKS=true`.
 2. **Decisions, not prose.** The local model returns *indices of chunks to
    keep*. Every byte forwarded upstream is verbatim from the original request,
    so it cannot hallucinate file contents. Its output is a handful of integers,
@@ -77,22 +77,69 @@ request, where content is new and appending is free.
    copy of every tool result and re-sends it each turn. If the same bytes were
    judged differently from one turn to the next, the prefix would change and
    every request would miss the cache. Deciding once — and identically forever
-   after — is what makes filtering cache-safe.
+   after — is what makes filtering cache-safe. So every earlier turn is
+   *replayed*: a block trimmed when it was the newest turn is trimmed again
+   from its stored decision on every later request. Before 2026-11-21 tail mode
+   skipped this, so the client's untrimmed copy went out one turn later, missed
+   the cache, and was written in full at 1.25x — a net loss on exactly the big
+   blocks it had trimmed.
 
 ### Invariants
 
 Enforced by the test suite, in priority order:
 
-- **Tail only.** Earlier messages and the system prompt are never modified.
+- **Tail only.** Only the newest turn is newly judged. Earlier messages are
+  changed only by replaying a stored decision, which reproduces the exact
+  bytes they were first sent as; the system prompt is never modified.
 - **Structure preserved.** A `tool_result` is shrunk, never removed — dropping
   one whose `tool_use` still exists is a hard 400. `tool_use_id` and `is_error`
   always survive.
-- **Cache breakpoints respected.** Blocks carrying `cache_control` are skipped.
+- **Cache breakpoints respected.** A `cache_control` block in an earlier turn
+  is never newly judged; a replay reproduces its first-sent bytes and keeps the
+  marker.
 - **Fail open.** Ollama down, a malformed body, or a bug in the pruner all fall
   back to forwarding the original bytes. A context optimiser that can take your
   Claude access down with it is a bad trade at any savings.
 - **Requests only.** Responses are never touched, so streaming relays
-  byte-for-byte.
+  byte-for-byte, with the upstream's own status code and headers (a 429 stays
+  a 429, and rate-limit headers reach the client).
+
+### Codex (OpenAI Responses API)
+
+Codex signed in with a ChatGPT account can route through the proxy too. Add a
+provider to `~/.codex/config.toml` (shared by the Codex desktop app and CLI)
+and make it the default:
+
+```toml
+model_provider = "smartcontext"   # top level, before any [table]
+
+[model_providers.smartcontext]
+name = "OpenAI via Smart Context"
+base_url = "http://127.0.0.1:4711/codex"
+wire_api = "responses"
+requires_openai_auth = true   # sends Codex's own ChatGPT sign-in
+supports_websockets = false   # the proxy relays HTTP/SSE
+
+[mcp_servers.smart-context]
+command = "uv"
+args = ["run", "--no-sync", "--directory", 'C:\path\to\Smart Context', "smart-context", "mcp"]
+```
+
+`/codex/*` requests forward to `https://chatgpt.com/backend-api/codex/*`
+(`SMARTCONTEXT_CODEX_UPSTREAM`). The same invariants apply to the `input`
+list: only the run of `function_call_output` / `custom_tool_call_output`
+items at the end is newly judged, earlier ones are replayed, outputs are
+shrunk but never removed and keep their `call_id`, and an output holding an
+image is never touched. Delete the `model_provider` line to bypass the proxy.
+
+### Rate limits
+
+Every upstream response's `anthropic-ratelimit-*` headers are recorded (on
+change, plus a 5-minute heartbeat). For Claude subscription traffic these
+include the plan's utilization per window, which Anthropic otherwise only
+shows inside its apps. `GET /_smartcontext/rate-limits?provider=anthropic`
+returns them with the `unified-<window>-utilization/-reset` headers parsed
+into `windows`.
 
 ## Setup
 
@@ -241,16 +288,39 @@ the app sets `ANTHROPIC_BASE_URL` at launch:
 After changing env vars or `settings.json`, restart already-running Claude
 sessions/processes so they pick up the new values.
 
-This setup applies to terminal-based Claude Code usage. It does not make Claude
-Desktop app sessions route through the proxy.
+This does not move Claude desktop app Code sessions onto the proxy: the app
+starts them with `ANTHROPIC_BASE_URL=https://api.anthropic.com`, overriding both
+the environment and `settings.json`, and their in-process subagents inherit it.
+
+To run delegated work from a desktop session through the proxy, run it as a
+separate CLI process with `tools/claude-sc.ps1`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\claude-sc.ps1 -Tier sonnet -PromptFile brief.md -WorkDir C:\repo
+```
+
+It points `claude -p` at the proxy, strips the desktop session's inherited
+`CLAUDE_CODE_*` variables, loads the recall MCP server for that run only, and
+adds the tier's instructions from `~/.claude/agents/*.md`. It runs headless in
+`auto` permission mode. Exit codes `3` (proxy down) and `4` (CLI missing or
+not signed in) tell the caller to fall back to an in-process subagent.
+
+Launching the desktop app's bundled `claude.exe` directly works too, but the
+child inherits the desktop session's `CLAUDE_CODE_*` variables: its transcript
+claims `entrypoint: claude-desktop`, it receives the desktop's progress nudges,
+and it has no recall tool unless one is registered (step 7). Every CLI process
+whose results the proxy trims needs `context_recall`, or a trimmed result can
+only be recovered by re-reading it.
 
 ### 7) Add MCP recall
 
 ```bash
-claude mcp add smart-context -- uv run --directory /path/to/Smart\ Context smart-context mcp
+claude mcp add --scope user smart-context -- uv run --no-sync --directory /path/to/Smart\ Context smart-context mcp
 ```
 
-Use your real checkout path for `/path/to/Smart Context`.
+Use your real checkout path for `/path/to/Smart Context`. `--scope user` makes
+it available to every Claude Code CLI process, however it was launched.
+`tools/claude-sc.ps1` also passes it per run.
 
 ### 8) Optional autostart recipes
 
@@ -292,6 +362,16 @@ RestartSec=2
 WantedBy=default.target
 ```
 
+Windows, Startup folder (what this checkout uses): `start-hidden.vbs` runs
+`start-server.bat` with no console window, logging to
+`%USERPROFILE%\.smartcontext\server.log`. It uses `uv run --no-sync`, so a
+login with no network yet still brings the proxy up. Put a shortcut to it in
+the Startup folder:
+
+```powershell
+$s = New-Object -ComObject WScript.Shell; $l = $s.CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\SmartContext.lnk"); $l.TargetPath = "wscript.exe"; $l.Arguments = '"C:\path\to\Smart Context\start-hidden.vbs"'; $l.Save()
+```
+
 Windows Task Scheduler (PowerShell, user context):
 
 ```powershell
@@ -322,6 +402,55 @@ The default model is `gemma3:12b` because it gave the best balance in testing.
 If you want to override it, set `SMARTCONTEXT_LOCAL_MODEL`.
 
 ## Benchmarks
+
+### Selection benchmark (`tools/keepbench.py`)
+
+Free, offline, and run on real material: source files formatted the way
+Claude Code's Read tool returns them, plus real Codex tool outputs from
+`~/.codex/sessions`, each with a request whose answer lives in one known
+chunk. A model either keeps that chunk or loses it, and its cut is arithmetic
+— no judge, no API calls.
+
+```bash
+uv run --no-sync python tools/keepbench.py --models qwen3.8:27b,qwen2.5:14b [--prompt conservative]
+```
+
+2026-11-21, 15 cases, 16GB RTX 5080:
+
+| Model | Prompt | Answer kept | Avg cut | Median s |
+| --- | --- | --- | --- | --- |
+| `qwen3.8:27b` | current | **15/15** | **80%** | 8.0 |
+| `qwen3.8:27b` | conservative | 15/15 | 47% | 8.9 |
+| `qwen2.5:14b` | conservative | 14/15 | 41% | 2.3 |
+| `qwen3.6:latest` | conservative | 12/15 | 36% | 5.3 |
+| `nemotron-3.5-lightning` | conservative | 12/15 | 12% | 4.1 |
+| `qwen3-coder:latest` | conservative | 10/15 | 10% | 113 |
+| `gemma3:12b` | conservative | 14/15 | 9% | 2.8 |
+
+The "conservative" prompt asked to keep anything "plausibly needed";
+`qwen3.8:27b` answered by keeping every chunk of every source-file read. Under
+the old prompt (a literal `[0, 3, 4]` example and a 128-token answer cap)
+`gemma3:12b` copied the example back and long answers were cut off mid-list —
+which is why the proxy had been trimming almost nothing.
+
+### What trimming saves (`tools/savings_estimate.py`)
+
+Replays real session history: every tool output big enough to trim is cut by
+`c`, and each request that carried it is re-priced — fresh input (1.25x cache
+write for Claude, 1x for Codex) on the first request, 0.1x cache reads after,
+capped at what each request actually paid. Over 14 days here, at the 80% cut
+`qwen3.8:27b` achieves:
+
+| | Share of cost saved | Share of prompt tokens |
+| --- | --- | --- |
+| Codex | 31% | 39% |
+| Claude Code | 9% | 11% |
+
+Claude Code saves less because its cost is dominated by cache reads of large
+contexts and by output. On a flat-rate plan the saving is limit headroom, not
+dollars. The dashboard reads both results from `/_smartcontext/savings-estimate`.
+
+### Earlier judge-based bake-off
 
 These are live bakeoff results from recent capture sets. Higher judge score is
 better; higher reduction is better; lower trim time is better.
@@ -454,9 +583,18 @@ What this adds over them:
   `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
 - The proxy never inspects or stores credentials — auth headers are relayed
   untouched.
-- The consumer Claude desktop app **cannot** use this. It talks to claude.ai's
-  backend rather than the Anthropic API, and its history lives server-side, so
-  there is no local context to manage.
+- The Claude desktop app **cannot** use this directly: plain chat talks to
+  claude.ai's backend, and Code-tab sessions are pinned to
+  `https://api.anthropic.com` (step 6). Work delegated to CLI subagents can.
+- What the local model judges relevance against matters as much as the model.
+  It is the conversation's newest assistant and user text, with client-injected
+  blocks removed (`<system-reminder>`, Claude Code's plain-text `# Environment`
+  block, Codex's `<environment_context>` and AGENTS.md) and each block capped at
+  600 characters. Before that, Claude Code requests were judged against
+  CLAUDE.md and environment boilerplate, and the model kept everything.
+- Decisions are memoised per conversation, not globally: replay only has to be
+  identical within one conversation, and the same file read in another session
+  is usually read for a different reason.
 
 ## Tests
 

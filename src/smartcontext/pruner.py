@@ -14,8 +14,12 @@ Three invariants, in priority order. Correctness beats savings every time:
 
 How much is scanned depends on ``scan_scope``:
 
-* ``tail`` (default) -- only the newest user turn. Earlier turns are left
-  byte-identical so cacheable prefixes stay stable.
+* ``tail`` (default) -- only the newest user turn is newly judged. Earlier
+  turns are *replayed*: a block trimmed back when it was the newest turn is
+  trimmed again, identically, from its memoised decision. Without the replay
+  the client's own full copy of that block goes out on the next request, the
+  bytes no longer match what the upstream cached, and the whole remainder is
+  re-written at 1.25x -- the block ends up billed in full one turn later.
 * ``full`` -- every message, as the original release did. This reduces context
   far more aggressively, at the cost of rewriting the cached prefix: downstream
   reads (0.1x) become writes (1.25x). Whether that trade pays depends on how
@@ -31,9 +35,10 @@ filtered safely and keep the marker intact.
 
 from __future__ import annotations
 
-import copy
 import hashlib
+import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,6 +56,8 @@ class PruneResult:
     est_before: int
     est_after: int
     blocks_filtered: int = 0
+    # Earlier blocks re-trimmed from a stored decision to keep the prefix stable.
+    blocks_replayed: int = 0
     local_model_used: bool = False
     handles: list[str] = field(default_factory=list)
     details: list[dict[str, Any]] = field(default_factory=list)
@@ -58,11 +65,23 @@ class PruneResult:
 
     @property
     def modified(self) -> bool:
-        return self.blocks_filtered > 0
+        return self.blocks_filtered > 0 or self.blocks_replayed > 0
 
 
 def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _decision_key(session_key: str, text: str) -> str:
+    """Memo key: the same bytes in the same conversation.
+
+    Per conversation, not global: replay only has to be identical within one
+    conversation (that is where the prefix cache lives), while the same file
+    read in another session is usually read for a different reason and
+    deserves its own judgement. A content-only key let one session's "keep
+    everything" stick to a file for every later session.
+    """
+    return _content_hash(f"{session_key}\x00{text}")
 
 
 def split_chunks(text: str, chunk_chars: int) -> list[str]:
@@ -107,30 +126,64 @@ def estimate_payload_tokens(payload: dict[str, Any]) -> int:
     return total
 
 
-def _recent_task_text(payload: dict[str, Any], limit: int = 2500) -> str:
-    """What the model is currently being asked -- the relevance yardstick.
+# Client-injected context, not the request: Claude Code wraps CLAUDE.md, todo
+# state and file notices in <system-reminder>; Codex sends its environment and
+# AGENTS.md as user messages. Left in, they filled the whole relevance window
+# -- a question about proxy.py was judged against CLAUDE.md's notes on Ollama.
+_INJECTED = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+# Whole blocks the client adds that are not the request. Claude Code 2.1.330
+# sends its environment ("# Environment ...") and tool notices as plain text
+# blocks ahead of the prompt; Codex sends <environment_context> and AGENTS.md.
+_INJECTED_MESSAGE = re.compile(
+    r"^\s*(<(environment_context|user_instructions|permissions|command-name|command-message|"
+    r"command-args|local-command-stdout|local-command-stderr|ide_opened_file|ide_selection)\b"
+    r"|# Environment\b|# AGENTS\.md instructions|The following deferred tools|"
+    r"As you answer the user's questions|Contents of [A-Za-z]:[\\/])",
+    re.IGNORECASE,
+)
+# No single block may fill the window: an injected block this module does not
+# recognise then costs at most this much of it, instead of all of it.
+_PART_LIMIT = 600
 
-    Uses the system prompt tail plus the most recent non-tool user text.
+
+def _clean_request_text(text: str) -> str:
+    text = _INJECTED.sub("", text).strip()
+    return "" if _INJECTED_MESSAGE.match(text) else text
+
+
+def _recent_task_text(payload: dict[str, Any], limit: int = 2500) -> str:
+    """What the assistant is currently doing -- the relevance yardstick.
+
+    Newest first: the assistant's latest words (usually what it is about to
+    look for) and the user's latest request, with injected reminders removed.
+    The system prompt is generic client boilerplate and is used only when the
+    conversation itself has no text at all.
     """
     from .tokens import block_text
 
     parts: list[str] = []
-    system = payload.get("system")
-    if isinstance(system, str):
-        parts.append(system[-800:])
-    elif isinstance(system, list):
-        parts.append(" ".join(block_text(b) for b in system)[-800:])
-
     for message in reversed(payload.get("messages") or []):
+        if not isinstance(message, dict):
+            continue
         content = message.get("content")
+        texts: list[str] = []
         if isinstance(content, str):
-            parts.append(content)
+            texts = [content]
         elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(block_text(block))
+            texts = [block_text(b) for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        # Newest block first: clients put injected context ahead of the prompt.
+        for text in reversed(texts):
+            cleaned = _clean_request_text(text)
+            if cleaned:
+                parts.append(cleaned[:_PART_LIMIT])
         if sum(len(p) for p in parts) > limit:
             break
+    if not parts:
+        system = payload.get("system")
+        if isinstance(system, str):
+            parts.append(system[-800:])
+        elif isinstance(system, list):
+            parts.append(" ".join(block_text(b) for b in system)[-800:])
     return " ".join(parts)[:limit]
 
 
@@ -139,6 +192,8 @@ class Pruner:
         self.settings = settings
         self.store = store
         self.local = local
+
+    # ------------------------------------------------------- Anthropic Messages
 
     async def prune(self, payload: dict[str, Any], session_key: str) -> PruneResult:
         est_before = estimate_payload_tokens(payload)
@@ -149,10 +204,15 @@ class Pruner:
             result.note = "no messages"
             return result
 
+        allow_text = self.settings.filter_text_blocks
+        min_chars = self.settings.min_block_chars
+
         # (message_index, block_index) for every oversized, filterable block in
-        # scope. `scan_scope` decides how wide that is: "tail" limits it to the
-        # newest user turn, "full" scans the whole conversation.
+        # scope. `scan_scope` decides how wide that is: "tail" limits new
+        # judgements to the newest user turn, "full" scans the whole conversation.
         targets: list[tuple[int, int]] = []
+        # Earlier blocks that may carry a stored decision to replay (tail only).
+        replays: list[tuple[int, int]] = []
         recall_ids = _recall_tool_use_ids(messages)
         latest_user_index: int | None = None
         for m_index in range(len(messages) - 1, -1, -1):
@@ -178,39 +238,48 @@ class Pruner:
                 for b_index, block in enumerate(content):
                     if _is_recalled(block, recall_ids):
                         continue
-                    if _is_filterable(
-                        block, self.settings.min_block_chars, allow_cache_control=allow_cc
-                    ):
+                    if _is_filterable(block, min_chars, allow_cache_control=allow_cc, allow_text=allow_text):
                         targets.append((m_index, b_index))
         else:
             if latest_user_index is None:
                 result.note = "no user content list"
                 return result
             content = messages[latest_user_index].get("content")
-            if not isinstance(content, list):
-                result.note = "no user content list"
-                return result
             for b_index, block in enumerate(content):
                 if _is_recalled(block, recall_ids):
                     continue
-                if _is_filterable(block, self.settings.min_block_chars, allow_cache_control=True):
+                if _is_filterable(block, min_chars, allow_cache_control=True, allow_text=allow_text):
                     targets.append((latest_user_index, b_index))
+            # cache_control is allowed here: a replay reproduces the exact
+            # bytes this block was sent as when it was the newest turn, and the
+            # marker itself is carried over untouched.
+            for m_index, message in enumerate(messages[:latest_user_index]):
+                if not isinstance(message, dict) or message.get("role") != "user":
+                    continue
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                for b_index, block in enumerate(content):
+                    if _is_recalled(block, recall_ids):
+                        continue
+                    if _is_filterable(block, min_chars, allow_cache_control=True, allow_text=allow_text):
+                        replays.append((m_index, b_index))
 
-        if not targets:
+        if not targets and not replays:
             result.note = "no oversized filterable blocks"
             return result
 
-        task = _recent_task_text(payload)
-        new_payload = copy.deepcopy(payload)
-        new_messages = new_payload["messages"]
+        task = _recent_task_text(payload) if targets else ""
+        sources = _tool_use_sources(messages) if targets else {}
+        replacements: dict[tuple[int, int], dict[str, Any]] = {}
 
         for m_index, b_index in targets:
-            content = new_messages[m_index]["content"]
-            block = content[b_index]
-            replaced = await self._filter_block(block, task, session_key)
+            block = messages[m_index]["content"][b_index]
+            source = sources.get(block.get("tool_use_id"), "") if isinstance(block, dict) else ""
+            replaced = await self._filter_block(block, task, session_key, source)
             if replaced is None:
                 continue
-            content[b_index] = replaced.block
+            replacements[(m_index, b_index)] = replaced.block
             result.blocks_filtered += 1
             result.local_model_used = result.local_model_used or replaced.used_local
             result.handles.extend(replaced.handles)
@@ -227,38 +296,92 @@ class Pruner:
                 }
             )
 
-        if result.blocks_filtered == 0:
-            result.note = "local model unavailable or kept everything"
+        for m_index, b_index in replays:
+            replaced = self._replay_block(messages[m_index]["content"][b_index], session_key)
+            if replaced is None:
+                continue
+            replacements[(m_index, b_index)] = replaced.block
+            result.blocks_replayed += 1
+
+        if not replacements:
+            result.note = (
+                "local model unavailable or kept everything" if targets else "nothing to replay"
+            )
             return result
+
+        # Copy-on-write: only the messages that change are copied, so a big
+        # history is not deep-copied on every request.
+        new_payload = dict(payload)
+        new_messages = list(messages)
+        for (m_index, b_index), new_block in replacements.items():
+            if new_messages[m_index] is messages[m_index]:
+                new_messages[m_index] = dict(messages[m_index])
+                new_messages[m_index]["content"] = list(messages[m_index]["content"])
+            new_messages[m_index]["content"][b_index] = new_block
+        new_payload["messages"] = new_messages
 
         result.payload = new_payload
         result.est_after = estimate_payload_tokens(new_payload)
-        result.note = f"filtered {result.blocks_filtered} block(s)"
+        result.note = _summary_note(result)
         return result
 
-    async def _filter_block(self, block: dict[str, Any], task: str, session_key: str) -> "_Replaced | None":
+    async def _filter_block(
+        self, block: dict[str, Any], task: str, session_key: str, source: str = ""
+    ) -> "_Replaced | None":
         from .tokens import block_text
 
         text = block_text(block)
+        decided = await self._decide(text, task, session_key, block.get("tool_use_id"), source)
+        if decided is None:
+            return None
+        chunks, keep, handles, used_local = decided
+        return _render_block(block, text, chunks, keep, handles, used_local)
+
+    def _replay_block(self, block: dict[str, Any], session_key: str) -> "_Replaced | None":
+        from .tokens import block_text
+
+        text = block_text(block)
+        found = self._lookup(text, session_key)
+        if found is None:
+            return None
+        chunks, keep, handles = found
+        return _render_block(block, text, chunks, keep, handles, used_local=False)
+
+    # --------------------------------------------------------- shared deciding
+
+    async def _decide(
+        self, text: str, task: str, session_key: str, tool_use_id: str | None, source: str = ""
+    ) -> tuple[list[str], list[int], list[str], bool] | None:
+        """Chunks plus which to keep, from the memo or a fresh local-model call.
+
+        ``None`` means leave the text alone: too small to split, local model
+        unavailable (fail open), or nothing worth dropping.
+        """
         if not text:
             return None
-
         chunks = split_chunks(text, self.settings.chunk_chars)
         if len(chunks) < 2:
             return None
 
-        digest = _content_hash(text)
+        digest = _decision_key(session_key, text)
         cached = self.store.get_decision(digest)
         used_local = False
 
         if cached is not None:
             keep, handles = cached
         else:
-            decision = await self.local.select_chunks(task, chunks)
+            decision = await self.local.select_chunks(task, chunks, source=source)
             if decision is None:
                 return None  # fail open: leave the block untouched
             used_local = True
-            keep = _trim_to_budget(decision.keep, chunks, self.settings.keep_budget_chars)
+            keep = _apply_budget(decision.keep, chunks, self.settings.keep_budget_chars)
+            # Counts and fingerprints only -- never the text -- so a surprising
+            # decision can be reproduced offline without logging anyone's prompts.
+            log.info(
+                "local model kept %d/%d chunks of %s (task %s, output %s)",
+                len(keep), len(chunks), source[:120] or "unknown tool",
+                _content_hash(task)[:8], _content_hash(text)[:8],
+            )
             dropped = [i for i in range(len(chunks)) if i not in keep]
             if not dropped:
                 # Nothing to gain; still memoise so we do not re-ask next turn.
@@ -268,7 +391,7 @@ class Pruner:
                 self.store.put_chunk(
                     chunks[i],
                     session_key=session_key,
-                    tool_use_id=block.get("tool_use_id"),
+                    tool_use_id=tool_use_id,
                     origin="tool_result",
                     token_est=estimate_tokens(chunks[i]),
                 )
@@ -278,49 +401,304 @@ class Pruner:
             self.store.put_chunk(
                 text,
                 session_key=session_key,
-                tool_use_id=block.get("tool_use_id"),
+                tool_use_id=tool_use_id,
                 origin="tool_result_full",
                 token_est=estimate_tokens(text),
             )
             self.store.put_decision(digest, keep, handles)
 
-        if not keep and not handles:
+        if (not keep and not handles) or len(chunks) - len(keep) <= 0:
             return None
+        return chunks, keep, handles, used_local
 
-        kept_text = "".join(chunks[i] for i in sorted(keep))
-        dropped_count = len(chunks) - len(keep)
-        if dropped_count <= 0:
+    def _lookup(self, text: str, session_key: str) -> tuple[list[str], list[int], list[str]] | None:
+        """A stored decision for exactly this text, without ever asking the model."""
+        if not text:
             return None
+        chunks = split_chunks(text, self.settings.chunk_chars)
+        if len(chunks) < 2:
+            return None
+        cached = self.store.get_decision(_decision_key(session_key, text))
+        if cached is None:
+            return None
+        keep, handles = cached
+        if (not keep and not handles) or len(chunks) - len(keep) <= 0:
+            return None
+        return chunks, keep, handles
 
-        footer = (
-            f"\n\n[smart-context: {dropped_count} of {len(chunks)} sections elided to save context. "
-            f"Full text is stored locally. Retrieve it with the context_recall tool using "
-            f"handle {handles[0] if handles else 'n/a'}"
-            + (f" (+{len(handles) - 1} more)" if len(handles) > 1 else "")
-            + ".]"
+    # ------------------------------------------------ OpenAI Responses (Codex)
+
+    async def prune_responses(self, payload: dict[str, Any], session_key: str) -> PruneResult:
+        """Same invariants as :meth:`prune`, for a Responses API ``input`` list.
+
+        Tool output items (``function_call_output`` / ``custom_tool_call_output``)
+        are shrunk, never removed, and keep their ``call_id``. Only the run of
+        outputs at the very end -- what the client appended since the model
+        last spoke -- is newly judged; earlier outputs are replayed from stored
+        decisions so the cached prefix keeps matching.
+        """
+        est_before = estimate_responses_tokens(payload)
+        result = PruneResult(payload=payload, est_before=est_before, est_after=est_before)
+
+        items = payload.get("input")
+        if not isinstance(items, list) or not items:
+            result.note = "no input items"
+            return result
+
+        recall_ids = _responses_recall_call_ids(items)
+        tail_start = len(items)
+        while tail_start > 0 and _item_type(items[tail_start - 1]) in _RESPONSES_OUTPUT_TYPES:
+            tail_start -= 1
+
+        task: str | None = None
+        sources: dict[str, str] = {}
+        replacements: dict[int, dict[str, Any]] = {}
+        for index, item in enumerate(items):
+            text = responses_output_text(item)
+            if text is None or len(text) < self.settings.min_block_chars:
+                continue
+            if item.get("call_id") in recall_ids:
+                continue
+            if index >= tail_start:
+                if task is None:
+                    task = _responses_task_text(payload)
+                    sources = _responses_call_sources(items)
+                source = sources.get(item.get("call_id"), "")
+                decided = await self._decide(text, task, session_key, item.get("call_id"), source)
+                if decided is None:
+                    continue
+                chunks, keep, handles, used_local = decided
+                new_item, after_text = _render_output_item(item, chunks, keep, handles)
+                replacements[index] = new_item
+                result.blocks_filtered += 1
+                result.local_model_used = result.local_model_used or used_local
+                result.handles.extend(handles)
+                result.details.append(
+                    {
+                        "message_index": index,
+                        "block_index": 0,
+                        "tool_use_id": item.get("call_id"),
+                        "before_text": text,
+                        "after_text": after_text,
+                        "handles": handles,
+                        "before_tokens_est": estimate_tokens(text),
+                        "after_tokens_est": estimate_tokens(after_text),
+                    }
+                )
+            else:
+                found = self._lookup(text, session_key)
+                if found is None:
+                    continue
+                chunks, keep, handles = found
+                replacements[index], _ = _render_output_item(item, chunks, keep, handles)
+                result.blocks_replayed += 1
+
+        if not replacements:
+            result.note = "no oversized tool outputs" if tail_start == len(items) else "kept everything"
+            return result
+
+        new_items = list(items)
+        for index, new_item in replacements.items():
+            new_items[index] = new_item
+        new_payload = dict(payload)
+        new_payload["input"] = new_items
+
+        result.payload = new_payload
+        result.est_after = estimate_responses_tokens(new_payload)
+        result.note = _summary_note(result)
+        return result
+
+
+def _summary_note(result: PruneResult) -> str:
+    parts = []
+    if result.blocks_filtered:
+        parts.append(f"filtered {result.blocks_filtered} block(s)")
+    if result.blocks_replayed:
+        parts.append(f"replayed {result.blocks_replayed} earlier")
+    return ", ".join(parts)
+
+
+def _render_text(chunks: list[str], keep: list[int], handles: list[str]) -> str:
+    kept_text = "".join(chunks[i] for i in sorted(keep))
+    dropped_count = len(chunks) - len(keep)
+    footer = (
+        f"\n\n[smart-context: {dropped_count} of {len(chunks)} sections elided to save context. "
+        f"Full text is stored locally. Retrieve it with the context_recall tool using "
+        f"handle {handles[0] if handles else 'n/a'}"
+        + (f" (+{len(handles) - 1} more)" if len(handles) > 1 else "")
+        + ".]"
+    )
+    return kept_text + footer
+
+
+def _render_block(
+    block: dict[str, Any],
+    text: str,
+    chunks: list[str],
+    keep: list[int],
+    handles: list[str],
+    used_local: bool,
+) -> "_Replaced":
+    after_text = _render_text(chunks, keep, handles)
+    new_block = dict(block)
+    if block.get("type") == "text":
+        # Plain text blocks carry their payload directly under "text",
+        # not nested in a "content" list like tool_result does.
+        new_block["text"] = after_text
+    else:
+        new_block["content"] = [{"type": "text", "text": after_text}]
+    if block.get("cache_control"):
+        new_block["cache_control"] = block["cache_control"]
+    return _Replaced(
+        block=new_block,
+        handles=handles,
+        used_local=used_local,
+        tool_use_id=block.get("tool_use_id"),
+        before_text=text,
+        after_text=after_text,
+        before_tokens_est=estimate_tokens(text),
+        after_tokens_est=estimate_tokens(after_text),
+    )
+
+
+# Responses API item types. Outputs are what the client sends back after a
+# tool call; calls are the model's own requests, used to name each output.
+_RESPONSES_OUTPUT_TYPES = {"function_call_output", "custom_tool_call_output"}
+_RESPONSES_CALL_TYPES = {"function_call", "custom_tool_call"}
+_RESPONSES_TEXT_PART_TYPES = {"input_text", "output_text"}
+
+
+def _item_type(item: Any) -> str | None:
+    return item.get("type") if isinstance(item, dict) else None
+
+
+def responses_output_text(item: Any) -> str | None:
+    """Text of a tool output item, or ``None`` if it must not be touched.
+
+    Outputs arrive as a plain string (``function_call_output``) or a list of
+    content parts (``custom_tool_call_output``). A list holding anything but
+    text -- a screenshot, say -- is left alone entirely.
+    """
+    if _item_type(item) not in _RESPONSES_OUTPUT_TYPES:
+        return None
+    output = item.get("output")
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list) and output and all(
+        isinstance(part, dict)
+        and part.get("type") in _RESPONSES_TEXT_PART_TYPES
+        and isinstance(part.get("text"), str)
+        for part in output
+    ):
+        return "\n".join(part["text"] for part in output)
+    return None
+
+
+def _render_output_item(
+    item: dict[str, Any], chunks: list[str], keep: list[int], handles: list[str]
+) -> tuple[dict[str, Any], str]:
+    after_text = _render_text(chunks, keep, handles)
+    new_item = dict(item)
+    if isinstance(item.get("output"), str):
+        new_item["output"] = after_text
+    else:
+        new_item["output"] = [{"type": "input_text", "text": after_text}]
+    return new_item, after_text
+
+
+def _describe_call(name: Any, arguments: Any) -> str:
+    """``Read {"file_path": ...}`` -- what a tool call asked for, for relevance."""
+    if not isinstance(arguments, str):
+        try:
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        except (TypeError, ValueError):
+            arguments = str(arguments)
+    return f"{name or 'tool'} {arguments}"[:600]
+
+
+def _tool_use_sources(messages: list[Any]) -> dict[str, str]:
+    """``tool_use`` id -> description of the call whose result it is."""
+    sources: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                sources[block["id"]] = _describe_call(block.get("name"), block.get("input"))
+    return sources
+
+
+def _responses_call_sources(items: list[Any]) -> dict[str, str]:
+    """``call_id`` -> description of the Responses tool call that produced it."""
+    sources: dict[str, str] = {}
+    for item in items:
+        if _item_type(item) in _RESPONSES_CALL_TYPES and isinstance(item.get("call_id"), str):
+            args = item.get("arguments") if item.get("type") == "function_call" else item.get("input")
+            sources[item["call_id"]] = _describe_call(item.get("name"), args)
+    return sources
+
+
+def _responses_recall_call_ids(items: list[Any]) -> set[str]:
+    """``call_id``s of calls to the recall tools, whose outputs are off-limits."""
+    ids: set[str] = set()
+    for item in items:
+        if _item_type(item) not in _RESPONSES_CALL_TYPES:
+            continue
+        name = str(item.get("name") or "")
+        if name.endswith(_RECALL_TOOL_SUFFIXES) and isinstance(item.get("call_id"), str):
+            ids.add(item["call_id"])
+    return ids
+
+
+def _message_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            part.get("text", "") for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
         )
+    return ""
 
-        new_block = dict(block)
-        after_text = kept_text + footer
 
-        if block.get("type") == "text":
-            # Plain text blocks carry their payload directly under "text",
-            # not nested in a "content" list like tool_result does.
-            new_block["text"] = after_text
-        else:
-            new_block["content"] = [{"type": "text", "text": after_text}]
-        if block.get("cache_control"):
-            new_block["cache_control"] = block["cache_control"]
-        return _Replaced(
-            block=new_block,
-            handles=handles,
-            used_local=used_local,
-            tool_use_id=block.get("tool_use_id"),
-            before_text=text,
-            after_text=after_text,
-            before_tokens_est=estimate_tokens(text),
-            after_tokens_est=estimate_tokens(after_text),
-        )
+def estimate_responses_tokens(payload: dict[str, Any]) -> int:
+    """Rough size of a Responses request. Encrypted reasoning is not counted."""
+    total = 0
+    if isinstance(payload.get("instructions"), str):
+        total += estimate_tokens(payload["instructions"])
+    for item in payload.get("input") or []:
+        kind = _item_type(item)
+        if kind == "message":
+            total += estimate_tokens(_message_text(item))
+        elif kind in _RESPONSES_OUTPUT_TYPES:
+            text = responses_output_text(item)
+            if text is not None:
+                total += estimate_tokens(text)
+        elif kind in _RESPONSES_CALL_TYPES:
+            for key in ("arguments", "input"):
+                if isinstance(item.get(key), str):
+                    total += estimate_tokens(item[key])
+    return total
+
+
+def _responses_task_text(payload: dict[str, Any], limit: int = 2500) -> str:
+    """The relevance yardstick for Codex: newest assistant and user text first,
+    without the environment / AGENTS.md messages Codex injects as user turns."""
+    parts: list[str] = []
+    for item in reversed(payload.get("input") or []):
+        if _item_type(item) == "message" and item.get("role") in ("user", "assistant"):
+            cleaned = _clean_request_text(_message_text(item))
+            if cleaned:
+                parts.append(cleaned[:_PART_LIMIT])
+        if sum(len(p) for p in parts) > limit:
+            break
+    if not parts and isinstance(payload.get("instructions"), str):
+        parts.append(payload["instructions"][-800:])
+    return " ".join(parts)[:limit]
 
 
 @dataclass
@@ -375,17 +753,35 @@ def _is_recalled(block: Any, recall_ids: set[str]) -> bool:
     return block.get("tool_use_id") in recall_ids
 
 
-def _is_filterable(block: Any, min_chars: int, allow_cache_control: bool = False) -> bool:
+def _is_filterable(
+    block: Any, min_chars: int, allow_cache_control: bool = False, allow_text: bool = False
+) -> bool:
     from .tokens import block_text
 
     if not isinstance(block, dict):
         return False
-    if block.get("type") not in _FILTERABLE_TYPES:
+    kind = block.get("type")
+    if kind not in _FILTERABLE_TYPES or (kind == "text" and not allow_text):
         return False
     # Never disturb a cache breakpoint the client placed.
     if block.get("cache_control") and not allow_cache_control:
         return False
     return len(block_text(block)) >= min_chars
+
+
+def _apply_budget(keep: list[int], chunks: list[str], budget_chars: int) -> list[int]:
+    """Cap the kept size only when the model actually ranked its answer.
+
+    The prompt asks for indices most-relevant-first, but models often answer in
+    plain ascending order (gemma3:12b does). Budgeting that list keeps whatever
+    comes first in the document -- imports and docstrings -- and drops the part
+    the request was about. An ascending list carries no ranking, so the model's
+    whole selection is kept instead.
+    """
+    ranked = any(later < earlier for earlier, later in zip(keep, keep[1:]))
+    if not ranked:
+        return sorted(set(keep))
+    return _trim_to_budget(keep, chunks, budget_chars)
 
 
 def _trim_to_budget(keep: list[int], chunks: list[str], budget_chars: int) -> list[int]:

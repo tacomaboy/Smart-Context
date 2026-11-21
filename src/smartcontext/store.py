@@ -88,7 +88,21 @@ CREATE TABLE IF NOT EXISTS request_prunes (
     FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_request_prunes_request ON request_prunes(request_id);
+
+-- Upstream rate-limit headers, e.g. Anthropic's anthropic-ratelimit-unified-*
+-- (plan utilization per window). Recorded on change, plus a heartbeat.
+CREATE TABLE IF NOT EXISTS rate_limits (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           REAL NOT NULL,
+    provider     TEXT NOT NULL,
+    headers_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limits_ts ON rate_limits(ts DESC);
 """
+
+# Re-record an unchanged rate-limit snapshot this often, so a reader can tell
+# "still at 40%" from "no traffic since this was taken".
+RATE_LIMIT_HEARTBEAT_S = 300.0
 
 
 @dataclass
@@ -122,6 +136,8 @@ class Store:
         with self._conn:
             self._conn.executescript(SCHEMA)
             self._migrate()
+        # provider -> (headers signature, ts) of the last stored snapshot.
+        self._last_rate_limit: dict[str, tuple[str, float]] = {}
 
     def _migrate(self) -> None:
         """Add columns introduced after a store was first created on disk."""
@@ -140,6 +156,51 @@ class Store:
     def close(self) -> None:
         with contextlib.suppress(Exception):
             self._conn.close()
+
+    # ----------------------------------------------------------- rate limits
+
+    def log_rate_limit(self, provider: str, headers: dict[str, str], now: float | None = None) -> bool:
+        """Store a snapshot if it changed, or the last one is a heartbeat old."""
+        now = time.time() if now is None else now
+        # Reset timestamps can tick between otherwise identical responses, so
+        # only the non-reset fields decide whether anything changed.
+        sig = json.dumps(
+            {k: v for k, v in sorted(headers.items()) if not k.endswith("-reset")}, sort_keys=True
+        )
+        last = self._last_rate_limit.get(provider)
+        if last is None:
+            row = self._conn.execute(
+                "SELECT ts, headers_json FROM rate_limits WHERE provider = ? ORDER BY ts DESC LIMIT 1",
+                (provider,),
+            ).fetchone()
+            if row:
+                prev = json.loads(row["headers_json"])
+                last = (
+                    json.dumps({k: v for k, v in sorted(prev.items()) if not k.endswith("-reset")}, sort_keys=True),
+                    row["ts"],
+                )
+        if last and last[0] == sig and now - last[1] < RATE_LIMIT_HEARTBEAT_S:
+            return False
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO rate_limits (ts, provider, headers_json) VALUES (?, ?, ?)",
+                (now, provider, json.dumps(headers, sort_keys=True)),
+            )
+        self._last_rate_limit[provider] = (sig, now)
+        return True
+
+    def rate_limits(self, limit: int = 500, provider: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT ts, provider, headers_json FROM rate_limits"
+        params: tuple[Any, ...] = ()
+        if provider:
+            query += " WHERE provider = ?"
+            params = (provider,)
+        query += " ORDER BY ts DESC LIMIT ?"
+        rows = self._conn.execute(query, params + (limit,)).fetchall()
+        return [
+            {"ts": row["ts"], "provider": row["provider"], "headers": json.loads(row["headers_json"])}
+            for row in reversed(rows)
+        ]
 
     # ---------------------------------------------------------------- chunks
 
@@ -455,3 +516,19 @@ def session_key_for(payload: dict[str, Any]) -> str:
             break
     digest = hashlib.sha256((system_text + " " + first_user).encode("utf-8", "replace"))
     return digest.hexdigest()[:16]
+
+
+def session_key_for_responses(payload: dict[str, Any]) -> str:
+    """Conversation key for a Responses API request (Codex).
+
+    Codex sends a ``prompt_cache_key`` that is fixed for a thread; without one,
+    fall back to the first user message, as for Anthropic requests.
+    """
+    key = payload.get("prompt_cache_key")
+    basis = key if isinstance(key, str) and key else ""
+    if not basis:
+        for item in payload.get("input") or []:
+            if isinstance(item, dict) and item.get("type") == "message" and item.get("role") == "user":
+                basis = json.dumps(item.get("content"), sort_keys=True)
+                break
+    return hashlib.sha256(("responses " + basis).encode("utf-8", "replace")).hexdigest()[:16]

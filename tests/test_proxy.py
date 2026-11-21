@@ -542,3 +542,85 @@ def test_upstream_pointing_at_self_is_rejected():
                         upstream="http://127.0.0.1:4711")
     with pytest.raises(ValueError, match="loop"):
         create_app(settings)
+
+
+CODEX_SSE = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900},"output_tokens":50}}}\n\n'
+
+@pytest.fixture
+def codex_harness(tmp_path):
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        if request.url.path == "/backend-api/codex/responses":
+            return httpx.Response(200, text=CODEX_SSE, headers={"content-type": "text/event-stream", "x-codex-primary-used-percent": "42"})
+        elif request.url.path == "/backend-api/codex/models":
+            return httpx.Response(200, json={"models": []})
+        elif request.url.path == "/v1/messages":
+            payload = json.loads(request.content)
+            if payload.get("stream"):
+                return httpx.Response(
+                    429,
+                    text='event: error\ndata: {"type":"error"}\n\n',
+                    headers={
+                        "content-type": "text/event-stream",
+                        "anthropic-ratelimit-unified-5h-utilization": "0.42",
+                        "anthropic-ratelimit-unified-5h-reset": "1795300000",
+                        "anthropic-ratelimit-unified-7d-utilization": "0.10"
+                    }
+                )
+            else:
+                return httpx.Response(
+                    200,
+                    json={"usage": {"input_tokens": 1}},
+                    headers={
+                        "anthropic-ratelimit-unified-5h-utilization": "0.42",
+                        "anthropic-ratelimit-unified-5h-reset": "1795300000",
+                        "anthropic-ratelimit-unified-7d-utilization": "0.10"
+                    }
+                )
+        else:
+            return httpx.Response(200, json={"ok": True})
+
+    settings = Settings(mode="shadow", data_dir=tmp_path, upstream="https://upstream.test", codex_upstream="https://chatgpt.test/backend-api")
+    app = create_app(settings)
+    app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        yield client, seen, app
+
+def test_codex_responses_is_forwarded_to_chatgpt_backend(codex_harness):
+    client, seen, _ = codex_harness
+    resp = client.post("/codex/responses", json={"model": "gpt-test", "stream": True, "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]})
+    assert resp.status_code == 200
+    assert resp.headers["x-codex-primary-used-percent"] == "42"
+    assert resp.text == CODEX_SSE
+    assert seen["url"] == "https://chatgpt.test/backend-api/codex/responses"
+
+def test_codex_models_is_forwarded_with_query(codex_harness):
+    client, seen, _ = codex_harness
+    resp = client.get("/codex/models?client_version=1")
+    assert resp.status_code == 200 and seen["url"] == "https://chatgpt.test/backend-api/codex/models?client_version=1"
+
+def test_streaming_rate_limited_status_reaches_client(codex_harness):
+    client, _, _ = codex_harness
+    resp = client.post("/v1/messages", json={"model": "claude-opus-5", "stream": True, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+    assert resp.status_code == 429 and resp.headers["anthropic-ratelimit-unified-5h-utilization"] == "0.42"
+
+def test_rate_limits_are_recorded_and_deduplicated(codex_harness):
+    client, _, _ = codex_harness
+    client.post("/v1/messages", json={"model": "claude-opus-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+    client.post("/v1/messages", json={"model": "claude-opus-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+    rows = client.get("/_smartcontext/rate-limits").json()
+    assert len(rows) == 1
+    assert rows[0]["provider"] == "anthropic"
+    assert rows[0]["windows"]["5h"]["utilization"] == 0.42
+    assert rows[0]["windows"]["5h"]["resets_at"] == 1795300000000
+    assert rows[0]["windows"]["7d"]["utilization"] == 0.10
+
+def test_codex_usage_splits_cached_input(codex_harness):
+    client, _, app = codex_harness
+    client.post("/codex/responses", json={"model": "gpt-test", "stream": True, "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]})
+    reqs = client.get("/_smartcontext/requests").json()["requests"]
+    row = next(r for r in reqs if str(r.get("note") or "").startswith("codex"))
+    assert row["cache_read_tokens"] == 900
+    assert row["input_tokens"] == 100

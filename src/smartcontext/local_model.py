@@ -22,20 +22,44 @@ from .config import OLLAMA_PORTS
 
 log = logging.getLogger("smartcontext.local")
 
-PROMPT = """You are a context filter. Decide which numbered excerpts are needed \
-to answer the request. Keep anything the answer would cite, reference, or depend on. \
-Drop boilerplate, repetition, and unrelated material.
+# No literal example index list: gemma3:12b answered a 39-excerpt file read with
+# the prompt's own "[0, 3, 4]" example, which keeps a file's imports and drops
+# the code that was asked about. The answer shape is enforced by FORMAT instead.
+PROMPT = """You decide which numbered excerpts of a tool's output an AI coding \
+assistant still needs.
 
-REQUEST:
+THE ASSISTANT'S CURRENT REQUEST:
 {task}
+
+THE EXCERPTS ARE THE OUTPUT OF:
+{source}
+
+Keep the excerpts that are relevant to the request: the ones that answer it, plus \
+any the assistant would need to understand or change that part, such as the start \
+of the function or block it sits in. Leave out excerpts about other things. \
+Excerpts you leave out are not lost: the assistant can fetch them back if it turns \
+out to need them. If the output is a tool catalog, keep only the tools the request \
+could use.
 
 EXCERPTS:
 {chunks}
 
-Reply with ONLY a JSON array of the integer indices to keep, most relevant first. \
-Example: [0, 3, 4]. If unsure, keep the excerpt. No prose.
+Answer with the indices of the excerpts to keep."""
+# Benchmarked with tools/keepbench.py (2026-11-21, qwen3.8:27b, 15 real cases):
+# this wording kept the answer 15/15 and cut 80% on average. The earlier
+# "keep every excerpt the request could plausibly need" wording also kept 15/15
+# but cut 47%, because it kept every chunk of every source-file read.
 
-For tool catalogs, return [] if no tools are needed. No prose."""
+# Ollama structured output: the reply is grammar-constrained to this shape, so
+# it always parses -- no fences, prose, or a list cut off half-way.
+FORMAT = {
+    "type": "object",
+    "properties": {"keep": {"type": "array", "items": {"type": "integer"}}},
+    "required": ["keep"],
+}
+
+# Rough characters-per-token for sizing the prompt against the context window.
+_CHARS_PER_TOKEN = 3.5
 
 
 @dataclass
@@ -50,9 +74,14 @@ class LocalModel:
         model: str = "gemma3:12b",
         base: str | None = None,
         timeout_s: float = 20.0,
+        num_ctx: int = 32768,
     ) -> None:
         self.model = model
         self.timeout_s = timeout_s
+        # Fixed on purpose: a request asking for a different num_ctx than the
+        # loaded model has makes Ollama reload it, which would happen on every
+        # differently-sized tool result if this tracked the prompt length.
+        self.num_ctx = num_ctx
         self._bases = [base] if base else list(OLLAMA_PORTS)
         self._live_base: str | None = None
 
@@ -109,13 +138,29 @@ class LocalModel:
     async def available(self) -> bool:
         return await self.preflight() is None
 
-    async def select_chunks(self, task: str, chunks: list[str], keep_at_least: int = 1) -> LocalDecision | None:
-        """Return the indices worth keeping, or ``None`` if the local model is unusable."""
+    async def select_chunks(
+        self, task: str, chunks: list[str], keep_at_least: int = 1, source: str = ""
+    ) -> LocalDecision | None:
+        """Return the indices worth keeping, or ``None`` if the local model is unusable.
+
+        ``source`` names the tool call that produced the chunks (``Read
+        src/app.py``, a shell command): what the assistant was looking for is
+        the strongest relevance signal there is, and without it the model
+        judges a file read against nothing but the conversation's opening text.
+        """
         if not chunks:
             return LocalDecision(keep=[], model=self.model)
 
         numbered = "\n\n".join(f"[{i}] {c[:1200]}" for i, c in enumerate(chunks))
-        prompt = PROMPT.format(task=task[:3000], chunks=numbered)
+        prompt = PROMPT.format(
+            task=task[:3000], source=(source or "(not known)")[:600], chunks=numbered
+        )
+        num_predict = max(128, 8 * len(chunks) + 32)
+        # Past the context window Ollama silently drops the *start* of the
+        # prompt -- the instructions. Better to leave the block untouched.
+        if len(prompt) / _CHARS_PER_TOKEN + num_predict > self.num_ctx:
+            log.info("tool output too large for the local model's context; passing it through")
+            return None
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s) as client:
@@ -135,7 +180,16 @@ class LocalModel:
                         # decision task, not a reasoning task -- we want the answer,
                         # not the thinking.
                         "think": False,
-                        "options": {"temperature": 0, "num_predict": 128},
+                        "format": FORMAT,
+                        # The answer is one index per chunk it keeps, each a few
+                        # tokens. A flat 128 cut a 50-chunk file read off
+                        # mid-list, which fails to parse, so big tool results
+                        # -- the ones worth trimming -- were never trimmed.
+                        "options": {
+                            "temperature": 0,
+                            "num_predict": num_predict,
+                            "num_ctx": self.num_ctx,
+                        },
                     },
                 )
                 resp.raise_for_status()

@@ -6,6 +6,8 @@ occasionally corrupts a request is worse than no proxy at all.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from smartcontext.config import Settings
@@ -24,7 +26,7 @@ class FakeLocal:
         self.fail = fail
         self.calls = 0
 
-    async def select_chunks(self, task, chunks, keep_at_least=1):
+    async def select_chunks(self, task, chunks, keep_at_least=1, source=""):
         self.calls += 1
         if self.fail:
             return None
@@ -315,7 +317,23 @@ async def test_assistant_tail_does_not_block_filtering_elsewhere(settings, store
     assert result.modified
 
 
+async def test_text_blocks_are_left_alone_by_default(settings, store):
+    """A user turn's text is the prompt itself (plus injected instructions);
+    trimming it can cut the task being asked, so it is opt-in."""
+    payload = {
+        "model": "claude-opus-5",
+        "system": "You are a helpful assistant.",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": BIG}]}],
+    }
+    local = FakeLocal()
+    result = await Pruner(settings, store, local).prune(payload, "sess1")
+
+    assert not result.modified
+    assert local.calls == 0
+
+
 async def test_oversized_text_block_is_shrunk(settings, store):
+    settings.filter_text_blocks = True
     payload = {
         "model": "claude-opus-5",
         "system": "You are a helpful assistant.",
@@ -382,3 +400,169 @@ def test_split_chunks_handles_one_oversized_line():
 )
 def test_parse_indices(raw, expected):
     assert _parse_indices(raw, upper=5) == expected
+
+
+def _next_turn(original: dict) -> dict:
+    """What the client re-sends next turn: the unpruned history plus a new exchange."""
+    payload = copy.deepcopy(original)
+    payload["messages"].append({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})
+    payload["messages"].append({"role": "user", "content": [{"type": "text", "text": "and now?"}]})
+    return payload
+
+
+async def test_trimmed_block_is_replayed_identically_next_turn(settings, store):
+    """A block trimmed on turn 1 must come out byte-identical on turn 2, from the
+    stored decision, without asking the local model again."""
+    local = FakeLocal()
+    pruner = Pruner(settings, store, local)
+
+    original = payload_with_tool_result()
+    result1 = await pruner.prune(original, "sess1")
+    assert result1.modified
+
+    result2 = await pruner.prune(_next_turn(original), "sess1")
+
+    assert result2.modified
+    assert result2.blocks_replayed == 1
+    assert result2.blocks_filtered == 0
+    assert result2.payload["messages"][2] == result1.payload["messages"][2]
+    assert local.calls == 1, "the replay must never ask the model"
+
+
+async def test_unjudged_earlier_block_is_not_newly_trimmed(settings, tmp_path):
+    """With no stored decision, an old oversized block is replayed as nothing:
+    tail mode never judges history for the first time."""
+    fresh = Store(tmp_path / "fresh.db")
+    try:
+        local = FakeLocal()
+        result = await Pruner(settings, fresh, local).prune(_next_turn(payload_with_tool_result()), "sess1")
+
+        assert not result.modified
+        assert local.calls == 0
+    finally:
+        fresh.close()
+
+
+async def test_replay_keeps_cache_control_marker(settings, store):
+    """The replayed block keeps the client's cache_control marker and its
+    trimmed text still names a handle."""
+    marker = {"type": "ephemeral"}
+    local = FakeLocal()
+    pruner = Pruner(settings, store, local)
+
+    original = payload_with_tool_result(cache_control=marker)
+    result1 = await pruner.prune(original, "sess1")
+    assert result1.modified
+
+    result2 = await pruner.prune(_next_turn(original), "sess1")
+
+    assert result2.blocks_replayed == 1
+    replayed = result2.payload["messages"][2]["content"][0]
+    assert replayed["cache_control"] == marker
+    assert "smart-context:" in replayed["content"][0]["text"]
+
+
+async def test_unranked_keep_list_is_not_cut_to_the_budget(settings, store):
+    """An ascending answer is not a ranking: budgeting it would keep only the
+    top of the document. The model's whole selection survives instead."""
+    local = FakeLocal(decision=[0, 2, 4, 6])
+    result = await Pruner(settings, store, local).prune(payload_with_tool_result(), "sess1")
+
+    chunks = split_chunks(BIG, settings.chunk_chars)
+    text = result.payload["messages"][-1]["content"][0]["content"][0]["text"]
+    for i in (0, 2, 4, 6):
+        assert chunks[i] in text
+    assert chunks[1] not in text
+
+
+async def test_ranked_keep_list_is_cut_to_the_budget(settings, store):
+    """A genuinely ranked answer is honoured most-relevant-first up to the budget."""
+    local = FakeLocal(decision=[6, 0, 2, 4])
+    result = await Pruner(settings, store, local).prune(payload_with_tool_result(), "sess1")
+
+    chunks = split_chunks(BIG, settings.chunk_chars)
+    text = result.payload["messages"][-1]["content"][0]["content"][0]["text"]
+    assert chunks[6] in text  # the top-ranked chunk always survives
+    assert sum(len(c) for c in chunks if c in text) <= settings.keep_budget_chars + len(chunks[6])
+
+
+class RecordingLocal(FakeLocal):
+    """Records the `source` each call was given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sources: list[str] = []
+
+    async def select_chunks(self, task, chunks, keep_at_least=1, source=""):
+        self.sources.append(source)
+        return await super().select_chunks(task, chunks, keep_at_least)
+
+
+async def test_tool_call_is_given_to_the_model_as_source(settings, store):
+    """What the assistant asked the tool for is the strongest relevance signal."""
+    local = RecordingLocal()
+    await Pruner(settings, store, local).prune(payload_with_tool_result(), "sess1")
+
+    assert local.sources == ["read {}"]
+
+
+def test_task_text_skips_injected_reminders_and_prefers_the_newest_request():
+    """CLAUDE.md arrives inside <system-reminder>; it must not crowd out the ask."""
+    from smartcontext.pruner import _recent_task_text
+
+    payload = {
+        "system": "You are Claude Code. " * 50,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>" + "Ollama tiering notes. " * 300 + "</system-reminder>"},
+                {"type": "text", "text": "Explain parse_unified_windows in proxy.py."},
+            ]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Let me read proxy.py."}]},
+        ],
+    }
+    task = _recent_task_text(payload)
+
+    assert "Ollama tiering" not in task
+    assert "You are Claude Code" not in task
+    assert task.startswith("Let me read proxy.py.")
+    assert "parse_unified_windows" in task
+
+
+async def test_each_conversation_gets_its_own_judgement(settings, store):
+    """Replay must be identical within a conversation, but another session
+    reading the same bytes for another reason is judged afresh."""
+    local = FakeLocal()
+    pruner = Pruner(settings, store, local)
+
+    await pruner.prune(payload_with_tool_result(), "sessA")
+    await pruner.prune(payload_with_tool_result(), "sessA")
+    assert local.calls == 1  # memoised within the conversation
+
+    await pruner.prune(payload_with_tool_result(), "sessB")
+    assert local.calls == 2
+
+
+def test_task_text_skips_claude_codes_plain_text_environment_block():
+    """Claude Code 2.1.330 sends its environment as an untagged text block
+    ahead of the prompt; it must not stand in for the request."""
+    from smartcontext.pruner import _recent_task_text
+
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "# Environment\nYou have been invoked in the following environment:\n" + "- detail\n" * 400},
+        {"type": "text", "text": "The following deferred tools are now available via ToolSearch:\n" + "mcp__x\n" * 300},
+        {"type": "text", "text": "How does parse_unified_windows convert the reset header?"},
+    ]}]}
+
+    assert _recent_task_text(payload) == "How does parse_unified_windows convert the reset header?"
+
+
+def test_an_unrecognised_injected_block_cannot_fill_the_window():
+    from smartcontext.pruner import _recent_task_text
+
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Fix the flaky login test."},
+        {"type": "text", "text": "Some new client notice. " * 500},
+    ]}]}
+    task = _recent_task_text(payload)
+
+    assert "Fix the flaky login test." in task
