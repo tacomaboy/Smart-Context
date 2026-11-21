@@ -427,6 +427,14 @@ uv run --no-sync python tools/keepbench.py --models qwen3.8:27b,qwen2.5:14b [--p
 | `qwen3-coder:latest` | conservative | 10/15 | 10% | 113 |
 | `gemma3:12b` | conservative | 14/15 | 9% | 2.8 |
 
+Current production choice: **`qwen2.5:14b`** (13/13 answered cases kept,
+57% cut, 2.2s median, fully on the GPU). `qwen3.8:27b` cuts more (80%) but
+on a 16GB card it cannot share the GPU with the always-loaded coding model
+(trims took 150s+ beside it), so it only makes sense when nothing else needs
+the GPU. In live use `qwen2.5:14b` has dropped the answer-bearing chunk at
+least once; the recall tool recovers it at the cost of an extra round trip.
+`tools/codebench.py` is the companion benchmark for coding models.
+
 The "conservative" prompt asked to keep anything "plausibly needed";
 `qwen3.8:27b` answered by keeping every chunk of every source-file read. Under
 the old prompt (a literal `[0, 3, 4]` example and a 128-token answer cap)

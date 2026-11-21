@@ -6,10 +6,10 @@ cd /d "%~dp0"
 rem Local settings for this machine (mode, local model). Anything already set
 rem in the environment wins.
 if not defined SMARTCONTEXT_MODE set SMARTCONTEXT_MODE=prune
-rem qwen3.8:27b won tools\keepbench.py on 2026-11-21: kept the answer in 15/15
-rem cases and cut 80% of each big output (gemma3:12b: 9%). It spills into
-rem system RAM on the 16GB card, so trims take ~9s typical, ~24s worst.
-if not defined SMARTCONTEXT_LOCAL_MODEL set SMARTCONTEXT_LOCAL_MODEL=qwen3.8:27b
-if not defined SMARTCONTEXT_LOCAL_TIMEOUT_S set SMARTCONTEXT_LOCAL_TIMEOUT_S=60
+rem qwen2.5:14b since 2026-11-21: tools\keepbench.py kept the answer in 13/13
+rem (57% cut, 2.2s median), fully on the GPU beside the always-loaded
+rem qwen3-coder-next server. qwen3.8:27b cut 80% but cannot share the 16GB card (180s+ trims).
+if not defined SMARTCONTEXT_LOCAL_MODEL set SMARTCONTEXT_LOCAL_MODEL=qwen2.5:14b
+if not defined SMARTCONTEXT_LOCAL_TIMEOUT_S set SMARTCONTEXT_LOCAL_TIMEOUT_S=30
 if not exist "%USERPROFILE%\.smartcontext" mkdir "%USERPROFILE%\.smartcontext"
 uv run --no-sync smart-context serve >> "%USERPROFILE%\.smartcontext\server.log" 2>&1
