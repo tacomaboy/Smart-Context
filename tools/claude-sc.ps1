@@ -83,17 +83,11 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("claude-sc-" + [guid]::NewGu
 New-Item -ItemType Directory -Path $tmp | Out-Null
 
 try {
-    # Recall tool for whatever the proxy elides, loaded for this run only, so
-    # desktop sessions are not handed a tool they have no use for.
-    $mcp = @{ mcpServers = @{ "smart-context" = @{
-        command = "uv"
-        args    = @("run", "--no-sync", "--directory", $scRoot, "smart-context", "mcp")
-    } } }
-    $mcpFile = Join-Path $tmp "mcp.json"
-    [System.IO.File]::WriteAllText($mcpFile, ($mcp | ConvertTo-Json -Depth 6), $utf8)
-
+    # The recall tool (context_recall) comes from the user-scope MCP server
+    # "smart-context" (README step 7), registered 2026-11-21, so it is not
+    # passed here; a second copy under the same name would clash.
     $argList = @("-p", "--model", $Tier, "--permission-mode", $PermissionMode,
-                 "--output-format", "json", "--mcp-config", $mcpFile)
+                 "--output-format", "json")
 
     $agentFiles = @{ sonnet = "sonnet-mundane-to-difficult.md"; opus = "opus-complex.md"; fable = "fable-large-planning.md" }
     if ($agentFiles.ContainsKey($Tier)) {

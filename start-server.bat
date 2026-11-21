@@ -5,7 +5,7 @@ rem a login with no connectivity yet still brings the proxy up.
 cd /d "%~dp0"
 rem Local settings for this machine (mode, local model). Anything already set
 rem in the environment wins.
-if not defined SMARTCONTEXT_MODE set SMARTCONTEXT_MODE=shadow
+if not defined SMARTCONTEXT_MODE set SMARTCONTEXT_MODE=prune
 rem qwen3.8:27b won tools\keepbench.py on 2026-11-21: kept the answer in 15/15
 rem cases and cut 80% of each big output (gemma3:12b: 9%). It spills into
 rem system RAM on the 16GB card, so trims take ~9s typical, ~24s worst.
