@@ -11,6 +11,8 @@ rem in 15/15 cases and cut 80% (qwen2.5:14b: 57%, gemma3:12b: 26%). It gets the
 rem GPU to itself; the coding model's server runs from system RAM so the two do
 rem not fight over the 16GB card (sharing it slowed trims to 150s+).
 if not defined SMARTCONTEXT_LOCAL_MODEL set SMARTCONTEXT_LOCAL_MODEL=qwen3.8:27b
-if not defined SMARTCONTEXT_LOCAL_TIMEOUT_S set SMARTCONTEXT_LOCAL_TIMEOUT_S=60
+rem 90s, not 60: under steady load some trims took just over a minute and passed
+rem through untrimmed (129 in one evening).
+if not defined SMARTCONTEXT_LOCAL_TIMEOUT_S set SMARTCONTEXT_LOCAL_TIMEOUT_S=90
 if not exist "%USERPROFILE%\.smartcontext" mkdir "%USERPROFILE%\.smartcontext"
 uv run --no-sync smart-context serve >> "%USERPROFILE%\.smartcontext\server.log" 2>&1
