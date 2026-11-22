@@ -427,12 +427,12 @@ uv run --no-sync python tools/keepbench.py --models qwen3.8:27b,qwen2.5:14b [--p
 | `qwen3-coder:latest` | conservative | 10/15 | 10% | 113 |
 | `gemma3:12b` | conservative | 14/15 | 9% | 2.8 |
 
-Current production choice: **`qwen2.5:14b`** (13/13 answered cases kept,
-57% cut, 2.2s median, fully on the GPU). `qwen3.8:27b` cuts more (80%) but
-on a 16GB card it cannot share the GPU with the always-loaded coding model
-(trims took 150s+ beside it), so it only makes sense when nothing else needs
-the GPU. In live use `qwen2.5:14b` has dropped the answer-bearing chunk at
-least once; the recall tool recovers it at the cost of an extra round trip.
+Current production choice: **`qwen3.8:27b`** with the GPU to itself (15/15
+kept, 80% cut). On this 16GB card it cannot share the GPU with another large
+model (trims slowed to 150s+ beside the coding model), so the local coding
+model runs CPU-only on its own llama-server. `qwen2.5:14b` (57% cut, 2.2s, fully
+on the GPU) is the fallback if the GPU must be shared; in live use it dropped
+the answer-bearing chunk at least once.
 `tools/codebench.py` is the companion benchmark for coding models.
 
 The "conservative" prompt asked to keep anything "plausibly needed";
