@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    Keeps Smart Context running: restarts it if nothing is listening on its port.
+    Keeps Smart Context and its intercept proxy running: restarts either one if
+    nothing is listening on its port.
 
 .DESCRIPTION
     Clients that route through the proxy (Codex via its `smartcontext` provider, Claude
@@ -12,6 +13,10 @@
     It deliberately does NOT restart a proxy that is listening but slow to answer
     /health: that usually means Ollama is busy or loading, and the proxy fails open by
     itself in that case. Killing it would only drop requests in flight.
+
+    The intercept proxy (127.0.0.1:4712, start-intercept-hidden.vbs) is what routes the
+    Claude desktop app's sessions into Smart Context; it is started on the first miss,
+    so it also comes up right after login without a Startup shortcut of its own.
 
     Runs one instance at a time (a named mutex) and logs restarts to
     %USERPROFILE%\.smartcontext\watchdog.log. Started at login by a Startup shortcut.
@@ -26,7 +31,10 @@ $mutex = New-Object System.Threading.Mutex($true, 'Global\SmartContextWatchdog',
 if (-not $created) { exit 0 }  # another watchdog is already running
 
 $root = Split-Path -Parent $PSScriptRoot
-$launcher = Join-Path $root 'start-hidden.vbs'
+$services = @(
+    @{ Name = 'Smart Context'; Port = $Port; Launcher = (Join-Path $root 'start-hidden.vbs'); MissesBeforeRestart = 2; Misses = 0 },
+    @{ Name = 'intercept proxy'; Port = 4712; Launcher = (Join-Path $root 'start-intercept-hidden.vbs'); MissesBeforeRestart = 1; Misses = 0 }
+)
 $log = Join-Path $env:USERPROFILE '.smartcontext\watchdog.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 
@@ -34,25 +42,22 @@ function Write-Log([string]$message) {
     Add-Content -Path $log -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $message)
 }
 
-function Test-Listening {
-    [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+function Test-Listening([int]$p) {
+    [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)
 }
 
-Write-Log "watchdog started (port $Port, every ${IntervalSeconds}s)"
-$misses = 0
+Write-Log ("watchdog started (ports {0}, every {1}s)" -f (($services | ForEach-Object { $_.Port }) -join ', '), $IntervalSeconds)
 while ($true) {
-    if (Test-Listening) {
-        $misses = 0
-    } else {
-        $misses++
-        if ($misses -ge 2) {
-            Write-Log "nothing listening on $Port for $misses checks; restarting Smart Context"
-            Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$launcher`""
-            $deadline = (Get-Date).AddSeconds(60)
-            while (-not (Test-Listening) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-            Write-Log ($(if (Test-Listening) { 'Smart Context is back' } else { 'Smart Context did not come back within 60s' }))
-            $misses = 0
-        }
+    foreach ($svc in $services) {
+        if (Test-Listening $svc.Port) { $svc.Misses = 0; continue }
+        $svc.Misses++
+        if ($svc.Misses -lt $svc.MissesBeforeRestart) { continue }
+        Write-Log ("nothing listening on {0} for {1} checks; starting {2}" -f $svc.Port, $svc.Misses, $svc.Name)
+        Start-Process -FilePath 'wscript.exe' -ArgumentList "`"$($svc.Launcher)`""
+        $deadline = (Get-Date).AddSeconds(60)
+        while (-not (Test-Listening $svc.Port) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+        Write-Log ($(if (Test-Listening $svc.Port) { "$($svc.Name) is up" } else { "$($svc.Name) did not come up within 60s" }))
+        $svc.Misses = 0
     }
     Start-Sleep -Seconds $IntervalSeconds
 }

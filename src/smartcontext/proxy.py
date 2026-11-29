@@ -113,6 +113,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.client = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.upstream_timeout_s, connect=10.0),
         follow_redirects=False,
+        # Never route upstream through an HTTPS_PROXY from the environment: if that
+        # proxy is `smart-context intercept`, it would hand the request straight back
+        # here and loop.
+        trust_env=False,
     )
     app.state.real_usage = RealUsageClient(settings.admin_api_key)
 

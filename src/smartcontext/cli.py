@@ -59,6 +59,21 @@ def cmd_mcp(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_intercept(args: argparse.Namespace) -> int:
+    import asyncio
+
+    from .intercept import ensure_certs, serve
+
+    ca, _, _ = ensure_certs()
+    if args.init:
+        print(ca)
+        return 0
+    print(f"intercept proxy on http://127.0.0.1:{args.port} -> Smart Context on 127.0.0.1:{args.sc_port}")
+    print(f"  CA for NODE_EXTRA_CA_CERTS: {ca}")
+    asyncio.run(serve(port=args.port, sc_port=args.sc_port))
+    return 0
+
+
 def cmd_stats(_: argparse.Namespace) -> int:
     settings = Settings.from_env()
     store = Store(settings.db_path)
@@ -431,6 +446,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="write every raw, unredacted request payload to <data_dir>/captures/ for `sweep` fixtures",
     )
     serve.set_defaults(func=cmd_serve)
+
+    intercept = sub.add_parser(
+        "intercept",
+        help="HTTPS proxy that hands api.anthropic.com traffic to Smart Context (for the desktop app)",
+    )
+    intercept.add_argument("--port", type=int, default=4712)
+    intercept.add_argument("--sc-port", type=int, default=4711)
+    intercept.add_argument("--init", action="store_true", help="only create the certificates and print the CA path")
+    intercept.set_defaults(func=cmd_intercept)
 
     mcp = sub.add_parser("mcp", help="run the recall MCP server on stdio")
     mcp.set_defaults(func=cmd_mcp)

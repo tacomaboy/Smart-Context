@@ -10,8 +10,9 @@ Claude Code, the SDKs, the `ant` CLI.
 
 In practice: the Claude Code CLI (including headless subagents launched from a
 desktop session with `tools/claude-sc.ps1`) and Codex through a provider entry.
-Sessions in the Claude desktop app's Code tab are not: the app pins them to
-`https://api.anthropic.com`.
+Sessions in the Claude desktop app's Code tab pin their base URL to
+`https://api.anthropic.com`, so they reach it through `smart-context intercept`,
+a local HTTPS proxy (see "Claude desktop app sessions" under Setup).
 
 ## Who this is for
 
@@ -288,9 +289,44 @@ the app sets `ANTHROPIC_BASE_URL` at launch:
 After changing env vars or `settings.json`, restart already-running Claude
 sessions/processes so they pick up the new values.
 
-This does not move Claude desktop app Code sessions onto the proxy: the app
-starts them with `ANTHROPIC_BASE_URL=https://api.anthropic.com`, overriding both
-the environment and `settings.json`, and their in-process subagents inherit it.
+`ANTHROPIC_BASE_URL` does not move Claude desktop app Code sessions onto the
+proxy: the app starts them with `ANTHROPIC_BASE_URL=https://api.anthropic.com`,
+overriding the environment, `settings.json` and managed settings alike (all
+tested 2026-11-29), and their in-process subagents inherit it.
+
+### Claude desktop app sessions
+
+Desktop sessions do honour a standard HTTPS proxy, so `smart-context intercept`
+(127.0.0.1:4712) catches them there:
+
+- For `CONNECT api.anthropic.com:443` it answers with a certificate from a CA
+  made on this machine (`%USERPROFILE%\.smartcontext\intercept\ca.pem`; its key
+  never leaves that folder, and a name constraint limits it to
+  `api.anthropic.com`). The decrypted bytes are piped unparsed to the proxy on
+  4711, so streaming and keep-alive behave exactly as before. If 4711 is not
+  listening, they go straight to the real API instead.
+- Every other host is tunnelled without decryption.
+
+Wire it up in `~/.claude/settings.json` (desktop sessions read these even though
+they ignore the base URL; CLI sessions keep going to 4711 directly via
+`NO_PROXY`):
+
+```json
+"env": {
+  "ANTHROPIC_BASE_URL": "http://127.0.0.1:4711",
+  "HTTPS_PROXY": "http://127.0.0.1:4712",
+  "NO_PROXY": "localhost,127.0.0.1,::1",
+  "NODE_EXTRA_CA_CERTS": "C:/Users/<you>/.smartcontext/intercept/ca.pem"
+}
+```
+
+Only Claude Code is told to trust the CA. Nothing is added to the Windows
+certificate store. `smart-context intercept --init` creates the certificates
+and prints the CA path. `tools/watchdog.ps1` starts the intercept proxy
+(`start-intercept-hidden.vbs`) and restarts it whenever port 4712 is not listening.
+While it is down, new desktop requests fail until the watchdog brings it back
+(30 seconds at most). To undo, remove the three keys. The proxy upstream never
+uses an `HTTPS_PROXY` (`trust_env=False`), so the two can't loop.
 
 To run delegated work from a desktop session through the proxy, run it as a
 separate CLI process with `tools/claude-sc.ps1`:
@@ -591,9 +627,8 @@ What this adds over them:
   `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
 - The proxy never inspects or stores credentials — auth headers are relayed
   untouched.
-- The Claude desktop app **cannot** use this directly: plain chat talks to
-  claude.ai's backend, and Code-tab sessions are pinned to
-  `https://api.anthropic.com` (step 6). Work delegated to CLI subagents can.
+- Plain chat in the Claude desktop app talks to claude.ai's backend and is
+  never routed here. Code-tab sessions are, through `smart-context intercept`.
 - What the local model judges relevance against matters as much as the model.
   It is the conversation's newest assistant and user text, with client-injected
   blocks removed (`<system-reminder>`, Claude Code's plain-text `# Environment`
