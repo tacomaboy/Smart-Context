@@ -75,7 +75,7 @@ class Settings:
     capture: bool = False
 
     # On by default: trim oversized `tools` catalogs before forwarding.
-    trim_tools: bool = True
+    trim_tools: bool = False
     max_tools: int = 64
     trim_tools_retry_missing: bool = True
 
@@ -126,7 +126,7 @@ class Settings:
                 or None
             ),
             capture=_env_bool("SMARTCONTEXT_CAPTURE", False),
-            trim_tools=_env_bool("SMARTCONTEXT_TRIM_TOOLS", True),
+            trim_tools=_env_bool("SMARTCONTEXT_TRIM_TOOLS", False),
             max_tools=_env_int("SMARTCONTEXT_MAX_TOOLS", 64),
             trim_tools_retry_missing=_env_bool("SMARTCONTEXT_TRIM_TOOLS_RETRY_MISSING", True),
             scan_scope=os.environ.get("SMARTCONTEXT_SCAN_SCOPE", "tail").strip().lower(),

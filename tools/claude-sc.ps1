@@ -84,7 +84,7 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 
 try {
     # The recall tool (context_recall) comes from the user-scope MCP server
-    # "smart-context" (README step 7), registered 2026-11-21, so it is not
+    # "smart-context" (REFERENCE.md step 7), registered 2026-11-21, so it is not
     # passed here; a second copy under the same name would clash.
     $argList = @("-p", "--model", $Tier, "--permission-mode", $PermissionMode,
                  "--output-format", "json")
