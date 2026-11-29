@@ -14,5 +14,9 @@ if not defined SMARTCONTEXT_LOCAL_MODEL set SMARTCONTEXT_LOCAL_MODEL=qwen3.8:27b
 rem 90s, not 60: under steady load some trims took just over a minute and passed
 rem through untrimmed (129 in one evening).
 if not defined SMARTCONTEXT_LOCAL_TIMEOUT_S set SMARTCONTEXT_LOCAL_TIMEOUT_S=90
+rem Skip the local model for outputs under 1800 chars (two 900-char chunks). From
+rem 4,476 logged decisions (2026-11-29): avoids 34% of local-model calls, each a
+rem multi-second wait, for 12% of the saving (larger cut-offs cost much more).
+if not defined SMARTCONTEXT_MIN_BLOCK_CHARS set SMARTCONTEXT_MIN_BLOCK_CHARS=1800
 if not exist "%USERPROFILE%\.smartcontext" mkdir "%USERPROFILE%\.smartcontext"
 uv run --no-sync smart-context serve >> "%USERPROFILE%\.smartcontext\server.log" 2>&1
