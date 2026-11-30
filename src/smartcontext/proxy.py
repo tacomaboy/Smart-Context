@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from contextlib import asynccontextmanager
@@ -113,10 +114,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.client = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.upstream_timeout_s, connect=10.0),
         follow_redirects=False,
-        # Never route upstream through an HTTPS_PROXY from the environment: if that
-        # proxy is `smart-context intercept`, it would hand the request straight back
-        # here and loop.
-        trust_env=False,
+        # Honour a company web proxy from the environment (HTTPS_PROXY), but never
+        # `smart-context intercept`: it would hand the request straight back here.
+        trust_env=not _env_proxy_is_intercept(),
     )
     app.state.real_usage = RealUsageClient(settings.admin_api_key)
 
@@ -455,6 +455,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await _forward(app, request, raw, streaming=False, record=None)
 
     return app
+
+
+def _env_proxy_is_intercept(env: dict[str, str] | None = None) -> bool:
+    """True when HTTPS_PROXY (any case) points at the local intercept proxy."""
+    from urllib.parse import urlsplit
+
+    env = os.environ if env is None else env
+    intercept_port = int(env.get("SMARTCONTEXT_INTERCEPT_PORT", "4712"))
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        value = env.get(key)
+        if not value:
+            continue
+        try:
+            url = urlsplit(value if "://" in value else f"http://{value}")
+            if url.hostname in {"127.0.0.1", "localhost", "::1"} and url.port == intercept_port:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _is_codex_path(path: str) -> bool:

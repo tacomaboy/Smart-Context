@@ -624,3 +624,14 @@ def test_codex_usage_splits_cached_input(codex_harness):
     row = next(r for r in reqs if str(r.get("note") or "").startswith("codex"))
     assert row["cache_read_tokens"] == 900
     assert row["input_tokens"] == 100
+
+
+def test_env_proxy_is_intercept_only_for_the_local_intercept_port():
+    from smartcontext.proxy import _env_proxy_is_intercept
+
+    assert _env_proxy_is_intercept({"HTTPS_PROXY": "http://127.0.0.1:4712"})
+    assert _env_proxy_is_intercept({"https_proxy": "localhost:4712"})
+    # A company proxy, even a local agent on another port, is honoured.
+    assert not _env_proxy_is_intercept({"HTTPS_PROXY": "http://proxy.corp.example:8080"})
+    assert not _env_proxy_is_intercept({"HTTPS_PROXY": "http://127.0.0.1:9000"})
+    assert not _env_proxy_is_intercept({})
