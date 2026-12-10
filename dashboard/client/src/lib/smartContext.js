@@ -1,10 +1,10 @@
-import { antigravityModelWeight, antigravityWeightedCost, weightedCost } from "./burndown.js";
+import { antigravityWeightedCost, weightedCost } from "./burndown.js";
+import { actualCostWeight, claudeModelWeight, detectProvider, savedCostWeight } from "./providers.js";
+
+export { claudeModelWeight };
 
 export function providerForRecord(r) {
-  const model = r?.model || "";
-  if (/^gemini/i.test(model)) return "antigravity";
-  if (r?.provider === "codex" || /^gpt|^o\d|codex/i.test(model)) return "codex";
-  return "claude";
+  return detectProvider(r);
 }
 
 export function contextMetrics(r) {
@@ -36,28 +36,11 @@ export function contextMetrics(r) {
   return { sent, trimmed, original, isShadow, pctSaved };
 }
 
-export function claudeModelWeight(model) {
-  const m = (model || "").toLowerCase();
-  if (m.includes("opus") || m.includes("fable")) return 5;
-  if (m.includes("haiku")) return 0.25;
-  return 1;
-}
-
 export function savedWeightedCost(r) {
   if (r?.mode !== "prune") return 0;
   const trimmed = Math.max(0, (r.estBefore ?? 0) - (r.estAfter ?? 0));
   if (!trimmed) return 0;
-  const provider = providerForRecord(r);
-  if (provider === "claude") {
-    return claudeModelWeight(r.model) * trimmed * (r.outcome === "replayed" ? 0.1 : 1.25);
-  }
-  if (provider === "codex") {
-    return trimmed * (r.outcome === "replayed" ? 0.1 : 1.0);
-  }
-  if (provider === "antigravity") {
-    return antigravityModelWeight(r.model) * trimmed * (r.outcome === "replayed" ? 0.1 : 1.0);
-  }
-  return 0;
+  return savedCostWeight(r, trimmed);
 }
 
 export function codexUsageWeightedCost(r) {
@@ -68,20 +51,7 @@ export function codexUsageWeightedCost(r) {
 }
 
 export function scActualWeightedCost(r) {
-  const provider = providerForRecord(r);
-  if (provider === "claude") {
-    return (
-      claudeModelWeight(r.model) *
-      ((r.inputTokens ?? 0) +
-        (r.outputTokens ?? 0) * 5 +
-        (r.cacheWriteTokens ?? 0) * 1.25 +
-        (r.cacheReadTokens ?? 0) * 0.1)
-    );
-  }
-  if (provider === "codex") {
-    return (r.inputTokens ?? 0) + (r.cacheReadTokens ?? 0) * 0.1 + (r.outputTokens ?? 0) * 5;
-  }
-  return 0;
+  return actualCostWeight(r);
 }
 
 export function computeWithoutSmartContext({

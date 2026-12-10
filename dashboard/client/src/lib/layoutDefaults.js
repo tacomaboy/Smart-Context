@@ -1,9 +1,11 @@
-import { PANELS, PANELS_BY_ID } from "./panelRegistry";
+import { PANEL_META as PANELS, PANEL_META_BY_ID as PANELS_BY_ID } from "./panelMeta.js";
 
-export const LAYOUT_VERSION = 4;
+export const LAYOUT_VERSION = 6;
 const V2_NEW_PANELS = ["smartcontext-models", "smartcontext-timeline"];
 const V3_BURNDOWN_SPLIT = ["burndown-claude", "burndown-codex", "burndown-antigravity"];
 const V4_NEW_PANELS = ["antigravity-plan-limits"];
+const V5_NEW_PANELS = ["gpu-memory"];
+const V6_NEW_PANELS = ["deepseek-usage", "deepseek-balance"];
 
 export const DEFAULT_TABS = [
   { id: "usage", label: "Usage" },
@@ -117,6 +119,8 @@ export function normalizeLayout(raw) {
   const toSurface = [];
   if (rawVersion < 2) toSurface.push(...V2_NEW_PANELS);
   if (rawVersion < 4) toSurface.push(...V4_NEW_PANELS);
+  if (rawVersion < 5) toSurface.push(...V5_NEW_PANELS);
+  if (rawVersion < 6) toSurface.push(...V6_NEW_PANELS);
 
   for (const id of toSurface) {
     if (seenPanels.has(id)) continue;
@@ -129,7 +133,17 @@ export function normalizeLayout(raw) {
       id === "antigravity-plan-limits"
         ? Math.min(gridCols, spanForThreeAcross)
         : Math.min(gridCols, Math.max(minSpan, Math.round((def.defaultColSpan / 12) * gridCols)));
-    targetTab.items.push({ id: def.id, colSpan, height: null });
+    const nextItem = { id: def.id, colSpan, height: null };
+    if (id === "gpu-memory") {
+      const gpuUsageIdx = targetTab.items.findIndex((item) => item.id === "gpu-usage");
+      if (gpuUsageIdx >= 0) {
+        targetTab.items.splice(gpuUsageIdx + 1, 0, nextItem);
+      } else {
+        targetTab.items.push(nextItem);
+      }
+    } else {
+      targetTab.items.push(nextItem);
+    }
     seenPanels.add(id);
   }
 

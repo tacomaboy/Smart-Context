@@ -12,6 +12,8 @@ Nothing is lost. Everything it removes is kept on your computer, and the AI can 
 | Anything else that uses the Anthropic API (SDKs, scripts) | Yes |
 | Codex (terminal and desktop app) | Yes |
 | Antigravity (CLI, desktop app, IDE) | Yes (via `PostToolUse` hook + MCP) |
+| DeepSeek API (`platform.deepseek.com` via Claude Code or OpenAI clients) | Yes (`/deepseek/*`) |
+| Custom OpenAI / Anthropic-compatible providers (`SMARTCONTEXT_EXTRA_PROVIDERS`) | Yes (`GET /_smartcontext/providers`) |
 | Claude desktop app, Code tab | Yes, with an extra step (advanced) |
 | Plain chat in the Claude app or on claude.ai | No. They don't use the API. |
 | Claude through Amazon Bedrock or Google Vertex | No. Not supported yet. |
@@ -206,6 +208,53 @@ Merge the two blocks into `%USERPROFILE%\.gemini\config\hooks.json` and
 start a new Antigravity session. Make sure Smart Context is running on
 `127.0.0.1:4711`; if it is ever down or times out, the hook fails open and leaves
 tool outputs untouched.
+
+## Connect DeepSeek (`platform.deepseek.com`)
+
+DeepSeek is **pay-per-token only** (prepaid cash balance) and works through Smart Context over both API dialects:
+
+- **Claude Code -> DeepSeek (Anthropic-compatible):**
+  ```powershell
+  # PowerShell
+  $env:ANTHROPIC_BASE_URL = "http://127.0.0.1:4711/deepseek"
+  $env:ANTHROPIC_API_KEY  = "sk-your-deepseek-key"
+  claude
+  ```
+  ```bash
+  # macOS / Linux (bash/zsh)
+  export ANTHROPIC_BASE_URL="http://127.0.0.1:4711/deepseek"
+  export ANTHROPIC_API_KEY="sk-your-deepseek-key"
+  claude
+  ```
+- **OpenAI-compatible clients / scripts -> DeepSeek:**
+  ```powershell
+  # PowerShell
+  $env:OPENAI_BASE_URL = "http://127.0.0.1:4711/deepseek/v1"
+  $env:OPENAI_API_KEY  = "sk-your-deepseek-key"
+  ```
+  ```bash
+  # macOS / Linux (bash/zsh)
+  export OPENAI_BASE_URL="http://127.0.0.1:4711/deepseek/v1"
+  export OPENAI_API_KEY="sk-your-deepseek-key"
+  ```
+
+By default, DeepSeek traffic uses `SMARTCONTEXT_DEEPSEEK_MODE=prune` with a higher pruning floor (`SMARTCONTEXT_DEEPSEEK_MIN_BLOCK_CHARS=4000`) so small/medium tool outputs keep 100% prefix-cache hits with zero local-GPU latency. You can switch to `shadow` (logging/tracking only) or override the threshold via env vars or `POST /_smartcontext/config`.
+
+To show live prepaid balance, spend, and UTC peak vs. off-peak (50% off) pricing on the dashboard's **Limits** tab, add `DEEPSEEK_API_KEY=sk-...` to `dashboard/server/.env`.
+
+## Adding new models or brands
+
+See [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md) to register zero-code OpenAI/Anthropic-compatible providers via `SMARTCONTEXT_EXTRA_PROVIDERS` or add a first-class brand to Smart Context and LLM Usage Dash.
+
+## Security defaults & verification
+
+- Both servers bind strictly to loopback (`127.0.0.1`) by default (`SMARTCONTEXT_HOST`, dashboard `HOST`).
+- Upstream routing validates paths against path traversal and authority confusion (SSRF guard); mutating control/dashboard APIs and WebSockets reject non-localhost `Origin` headers (CSRF protection), with optional `SMARTCONTEXT_CONTROL_TOKEN` bearer auth.
+- Desktop intercept private keys and optional request captures are written with owner-only `0o600` permissions.
+- **Run tests & lints:**
+  - Python proxy & core: `uv run --no-sync pytest -q`
+  - Dashboard server: `cd dashboard/server; npm test`
+  - Dashboard client: `cd dashboard/client; npm test; npm run lint; npm run build`
 
 ## Is it working?
 

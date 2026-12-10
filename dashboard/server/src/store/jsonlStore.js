@@ -1,15 +1,33 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.resolve(__dirname, "..", "..", "data");
+const DEFAULT_DATA_DIR = path.resolve(__dirname, "..", "..", "data");
 const TAIL_CHUNK_BYTES = 64 * 1024;
+const SAFE_STORE_NAME_RE = /^[a-zA-Z0-9_-]+$/;
+const MAX_READ_LAST_LIMIT = 200_000;
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+export function getDataDir() {
+  const dir = process.env.DASHBOARD_DATA_DIR ? path.resolve(process.env.DASHBOARD_DATA_DIR) : DEFAULT_DATA_DIR;
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function assertSafeStoreName(name) {
+  if (typeof name !== "string" || !SAFE_STORE_NAME_RE.test(name)) {
+    throw new Error(`invalid store name: ${String(name)}`);
+  }
+  return name;
+}
 
 function filePath(name) {
-  return path.join(DATA_DIR, `${name}.jsonl`);
+  return path.join(getDataDir(), `${assertSafeStoreName(name)}.jsonl`);
+}
+
+function jsonFilePath(name) {
+  return path.join(getDataDir(), `${assertSafeStoreName(name)}.json`);
 }
 
 export function append(name, record) {
@@ -24,17 +42,19 @@ export function append(name, record) {
 // characters split across chunk boundaries never corrupt.
 export function readLast(name, limit = 500) {
   const file = filePath(name);
-  if (!fs.existsSync(file) || limit <= 0) return [];
+  const parsed = Number(limit);
+  if (!fs.existsSync(file) || !Number.isFinite(parsed) || parsed <= 0) return [];
+  const boundedLimit = Math.min(MAX_READ_LAST_LIMIT, Math.max(1, Math.trunc(parsed)));
 
   const fd = fs.openSync(file, "r");
   try {
     const size = fs.fstatSync(fd).size;
     if (size === 0) return [];
 
-    // We want at least `limit + 2` newline bytes (one for a possible trailing
-    // newline, plus one before the first line we keep so we don't parse a
-    // partial line at the chunk boundary).
-    const neededNewlines = limit + 2;
+    // We want at least `boundedLimit + 2` newline bytes (one for a possible
+    // trailing newline, plus one before the first line we keep so we don't parse
+    // a partial line at the chunk boundary).
+    const neededNewlines = boundedLimit + 2;
     const chunks = [];
     let pos = size;
     let newlines = 0;
@@ -42,16 +62,14 @@ export function readLast(name, limit = 500) {
     while (pos > 0 && newlines < neededNewlines) {
       const len = Math.min(TAIL_CHUNK_BYTES, pos);
       pos -= len;
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, pos);
-      const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
-      chunks.push(slice);
-      for (let i = 0; i < slice.length; i++) {
-        if (slice[i] === 0x0a) newlines++;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      chunks.unshift(buf);
+      for (let i = 0; i < len; i++) {
+        if (buf[i] === 10) newlines++;
       }
     }
 
-    chunks.reverse();
     let text = Buffer.concat(chunks).toString("utf8");
     // If we stopped mid-file, drop the partial leading fragment before the first newline.
     if (pos > 0) {
@@ -60,7 +78,7 @@ export function readLast(name, limit = 500) {
     }
 
     const lines = text.split("\n").filter(Boolean);
-    const tail = lines.slice(-limit);
+    const tail = lines.slice(-boundedLimit);
     const out = [];
     for (const line of tail) {
       try {
@@ -83,7 +101,7 @@ export function readSince(name, sinceTimestampMs) {
 // need to remember where they left off between restarts, and for persisted
 // dashboard layout configuration.
 export function readJson(name, fallback) {
-  const file = path.join(DATA_DIR, `${name}.json`);
+  const file = jsonFilePath(name);
   if (!fs.existsSync(file)) return fallback;
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -93,8 +111,17 @@ export function readJson(name, fallback) {
 }
 
 export function writeJson(name, value, { pretty = false } = {}) {
-  const file = path.join(DATA_DIR, `${name}.json`);
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value), "utf8");
-  fs.renameSync(tmp, file); // atomic swap, so a crash mid-write can't truncate it
+  const file = jsonFilePath(name);
+  const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value), "utf8");
+    fs.renameSync(tmp, file); // atomic swap, so a crash mid-write can't truncate it
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }

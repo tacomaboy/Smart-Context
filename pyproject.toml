@@ -1,7 +1,7 @@
 [project]
 name = "smart-context"
 version = "0.1.0"
-description = "Local context manager for Claude API traffic: a cache-safe filtering proxy with recall."
+description = "Local context manager and multi-provider proxy (Claude, Codex, Antigravity, DeepSeek, custom OpenAI/Anthropic brands) with recoverable recall and LLM Usage Dash."
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

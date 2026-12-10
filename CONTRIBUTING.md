@@ -27,9 +27,11 @@ Thanks for contributing.
 3. Optional dashboard setup & checks (under `dashboard/`):
 
    ```bash
-   cd dashboard/server && npm install
-   cd ../client && npm install && npm run lint && npm run build
+   cd dashboard/server && npm install && npm test
+   cd ../client && npm install && npm test && npm run lint && npm run build
    ```
+
+   To add a new AI vendor or model family, see [docs/ADDING_A_PROVIDER.md](docs/ADDING_A_PROVIDER.md).
 
 4. Optional quick checks during development:
 

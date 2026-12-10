@@ -206,7 +206,13 @@ class Pruner:
 
     # ------------------------------------------------------- Anthropic Messages
 
-    async def prune(self, payload: dict[str, Any], session_key: str) -> PruneResult:
+    async def prune(
+        self,
+        payload: dict[str, Any],
+        session_key: str,
+        *,
+        min_block_chars_override: int | None = None,
+    ) -> PruneResult:
         est_before = estimate_payload_tokens(payload)
         result = PruneResult(payload=payload, est_before=est_before, est_after=est_before)
 
@@ -216,7 +222,7 @@ class Pruner:
             return result
 
         allow_text = self.settings.filter_text_blocks
-        min_chars = self.settings.min_block_chars
+        min_chars = self.settings.min_block_chars if min_block_chars_override is None else min_block_chars_override
 
         # (message_index, block_index) for every oversized, filterable block in
         # scope. `scan_scope` decides how wide that is: "tail" limits new
@@ -519,6 +525,111 @@ class Pruner:
         result.note = _summary_note(result)
         return result
 
+    # ---------------------------------------- OpenAI Chat Completions (DeepSeek)
+
+    async def prune_chat_completions(
+        self,
+        payload: dict[str, Any],
+        session_key: str,
+        *,
+        min_block_chars_override: int | None = None,
+    ) -> PruneResult:
+        """Trim oversized ``role: 'tool'`` messages for Chat Completions requests."""
+        est_before = estimate_chat_completions_tokens(payload)
+        result = PruneResult(payload=payload, est_before=est_before, est_after=est_before)
+
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            result.note = "no messages"
+            return result
+
+        min_chars = self.settings.min_block_chars if min_block_chars_override is None else min_block_chars_override
+        recall_ids = _chat_recall_call_ids(messages)
+
+        if self.settings.scan_scope == "full":
+            tail_start = 0
+        else:
+            tail_start = len(messages)
+            while (
+                tail_start > 0
+                and isinstance(messages[tail_start - 1], dict)
+                and messages[tail_start - 1].get("role") == "tool"
+            ):
+                tail_start -= 1
+
+        task: str | None = None
+        sources: dict[str, str] = {}
+        replacements: dict[int, dict[str, Any]] = {}
+
+        for index, msg in enumerate(messages):
+            if not isinstance(msg, dict) or msg.get("role") != "tool":
+                continue
+            text = msg.get("content")
+            if not isinstance(text, str) or len(text) < min_chars:
+                continue
+            tool_call_id = msg.get("tool_call_id")
+            if isinstance(tool_call_id, str) and tool_call_id in recall_ids:
+                continue
+
+            if index >= tail_start:
+                if task is None:
+                    task = _chat_task_text(messages)
+                    sources = _chat_call_sources(messages)
+                source = sources.get(tool_call_id, "") if isinstance(tool_call_id, str) else ""
+                decided = await self._decide(
+                    text,
+                    task,
+                    session_key,
+                    tool_call_id if isinstance(tool_call_id, str) else None,
+                    source,
+                )
+                if decided is None:
+                    continue
+                chunks, keep, handles, used_local = decided
+                after_text = _render_text(chunks, keep, handles)
+                new_msg = dict(msg)
+                new_msg["content"] = after_text
+                replacements[index] = new_msg
+                result.blocks_filtered += 1
+                result.local_model_used = result.local_model_used or used_local
+                result.handles.extend(handles)
+                result.details.append(
+                    {
+                        "message_index": index,
+                        "block_index": 0,
+                        "tool_use_id": tool_call_id,
+                        "before_text": text,
+                        "after_text": after_text,
+                        "handles": handles,
+                        "before_tokens_est": estimate_tokens(text),
+                        "after_tokens_est": estimate_tokens(after_text),
+                    }
+                )
+            else:
+                found = self._lookup(text, session_key)
+                if found is None:
+                    continue
+                chunks, keep, handles = found
+                new_msg = dict(msg)
+                new_msg["content"] = _render_text(chunks, keep, handles)
+                replacements[index] = new_msg
+                result.blocks_replayed += 1
+
+        if not replacements:
+            result.note = "no oversized tool messages" if tail_start == len(messages) else "kept everything"
+            return result
+
+        new_messages = list(messages)
+        for index, new_msg in replacements.items():
+            new_messages[index] = new_msg
+        new_payload = dict(payload)
+        new_payload["messages"] = new_messages
+
+        result.payload = new_payload
+        result.est_after = estimate_chat_completions_tokens(new_payload)
+        result.note = _summary_note(result)
+        return result
+
     # ------------------------------------------------- standalone text (hooks)
 
     async def prune_text(
@@ -755,6 +866,68 @@ def estimate_responses_tokens(payload: dict[str, Any]) -> int:
                 if isinstance(item.get(key), str):
                     total += estimate_tokens(item[key])
     return total
+
+
+def estimate_chat_completions_tokens(payload: dict[str, Any]) -> int:
+    """Rough token count for an OpenAI / DeepSeek Chat Completions request."""
+    total = 0
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        total += estimate_tokens(_message_text(msg))
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                total += estimate_tokens(fn["arguments"])
+    return total
+
+
+def _chat_task_text(messages: list[Any], limit: int = 2500) -> str:
+    """Most recent user message text in a Chat Completions ``messages`` list."""
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        text = _message_text(msg).strip()
+        if text:
+            return text[:limit]
+    return ""
+
+
+def _chat_call_sources(messages: list[Any]) -> dict[str, str]:
+    """``tool_call_id`` -> description of the assistant tool call that produced it."""
+    sources: dict[str, str] = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tc_id = tc.get("id")
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = fn.get("name") or tc.get("name") or ""
+            args = fn.get("arguments") or ""
+            if isinstance(tc_id, str) and tc_id and name:
+                sources[tc_id] = _describe_call(name, args)
+    return sources
+
+
+def _chat_recall_call_ids(messages: list[Any]) -> set[str]:
+    """``tool_call_id``s for Smart Context recall tool calls."""
+    ids: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or tc.get("name") or "")
+            tc_id = tc.get("id")
+            if name.endswith(_RECALL_TOOL_SUFFIXES) and isinstance(tc_id, str):
+                ids.add(tc_id)
+    return ids
 
 
 def _responses_task_text(payload: dict[str, Any], limit: int = 2500) -> str:

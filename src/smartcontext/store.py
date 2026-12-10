@@ -532,3 +532,21 @@ def session_key_for_responses(payload: dict[str, Any]) -> str:
                 basis = json.dumps(item.get("content"), sort_keys=True)
                 break
     return hashlib.sha256(("responses " + basis).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def session_key_for_chat_completions(payload: dict[str, Any]) -> str:
+    """Conversation key for OpenAI / DeepSeek Chat Completions requests."""
+    system_text = ""
+    first_user = ""
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role in {"system", "developer"} and not system_text:
+            system_text = json.dumps(message.get("content"), sort_keys=True)
+        elif role == "user" and not first_user:
+            first_user = json.dumps(message.get("content"), sort_keys=True)
+        if system_text and first_user:
+            break
+    digest = hashlib.sha256(("chat " + system_text + " " + first_user).encode("utf-8", "replace"))
+    return digest.hexdigest()[:16]

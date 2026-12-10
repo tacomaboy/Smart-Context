@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, CartesianGrid } from "recharts";
 import { useLiveSeries } from "../../../hooks/useLiveSeries";
+import { usePersistedState } from "../../../hooks/usePersistedState";
 import {
   TIERS,
   tierForClaudeModel,
   tierForCodexModel,
   tierForAntigravityModel,
+  tierForDeepSeekModel,
   toShare,
   shareTooltip,
 } from "../../../lib/modelTiers";
@@ -18,14 +20,17 @@ const RANGES = {
   "24h": { bucketMs: HOUR_MS, buckets: 24, labelFn: (ts) => new Date(ts).toLocaleTimeString([], { hour: "numeric" }) },
   "7d": { bucketMs: DAY_MS, buckets: 7, labelFn: (ts) => new Date(ts).toLocaleDateString([], { weekday: "short" }) },
 };
+const RANGE_KEYS = Object.keys(RANGES);
+const MODES = ["share", "count"];
 
 export function UsageBurnRatePanel() {
   const claudeRecords = useLiveSeries("/dashboard-api/claude-code-usage", "claude-code-usage", 50000);
   const codexRecords = useLiveSeries("/dashboard-api/codex-usage", "codex-usage", 50000);
   const antigravityRecords = useLiveSeries("/dashboard-api/antigravity-usage", "antigravity-usage", 50000);
+  const deepseekRecords = useLiveSeries("/dashboard-api/deepseek-usage", "deepseek-usage", 50000);
   const ollamaRecords = useLiveSeries("/dashboard-api/ollama-requests", "ollama-request", 20000);
-  const [range, setRange] = useState("24h");
-  const [mode, setMode] = useState("share");
+  const [range, setRange] = usePersistedState("usage-burn-rate.range", "24h", RANGE_KEYS);
+  const [mode, setMode] = usePersistedState("usage-burn-rate.mode", "share", MODES);
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -40,6 +45,7 @@ export function UsageBurnRatePanel() {
     const claudeInWindow = claudeRecords.filter((r) => r.ts >= windowStart);
     const codexInWindow = codexRecords.filter((r) => r.ts >= windowStart);
     const antigravityInWindow = antigravityRecords.filter((r) => r.ts >= windowStart);
+    const deepseekInWindow = deepseekRecords.filter((r) => r.ts >= windowStart);
     const ollamaInWindow = ollamaRecords.filter((r) => r.ts >= windowStart);
 
     const bucketed = new Map();
@@ -52,6 +58,7 @@ export function UsageBurnRatePanel() {
     for (const r of claudeInWindow) addTurn(r.ts, tierForClaudeModel(r.model));
     for (const r of codexInWindow) addTurn(r.ts, tierForCodexModel(r.model));
     for (const r of antigravityInWindow) addTurn(r.ts, tierForAntigravityModel(r.model));
+    for (const r of deepseekInWindow) addTurn(r.ts, tierForDeepSeekModel(r.model));
     for (const r of ollamaInWindow) addTurn(r.ts, "Ollama");
 
     const windowEndBucket = Math.floor(now / bucketMs) * bucketMs;
@@ -61,13 +68,17 @@ export function UsageBurnRatePanel() {
       rows.push({ key, label: labelFn(key), ...(bucketed.get(key) ?? {}) });
     }
     const total =
-      claudeInWindow.length + codexInWindow.length + antigravityInWindow.length + ollamaInWindow.length;
+      claudeInWindow.length +
+      codexInWindow.length +
+      antigravityInWindow.length +
+      deepseekInWindow.length +
+      ollamaInWindow.length;
     return {
       chartData: rows,
       totalTurns: total,
       localShare: total ? Math.round((ollamaInWindow.length / total) * 100) : 0,
     };
-  }, [claudeRecords, codexRecords, antigravityRecords, ollamaRecords, now, bucketMs, buckets, labelFn]);
+  }, [claudeRecords, codexRecords, antigravityRecords, deepseekRecords, ollamaRecords, now, bucketMs, buckets, labelFn]);
 
   const busiest = chartData.reduce(
     (max, row) => {
@@ -83,7 +94,7 @@ export function UsageBurnRatePanel() {
     <>
       <div className="panel-toolbar">
         <p className="muted panel-desc">
-          Claude Code, Codex, Antigravity, and Ollama turns per {range === "24h" ? "hour" : "day"}.
+          Claude Code, Codex, Antigravity, DeepSeek, and Ollama turns per {range === "24h" ? "hour" : "day"}.
         </p>
         <div className="range-toggle">
           {Object.keys(RANGES).map((key) => (

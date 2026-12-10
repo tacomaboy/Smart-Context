@@ -4,6 +4,8 @@ import path from "node:path";
 import chokidar from "chokidar";
 import { append, readLast } from "../store/jsonlStore.js";
 import { broadcast } from "../wsHub.js";
+import { isDeepSeekModel } from "../providers/registry.js";
+import { recordDeepSeekUsage } from "./deepseekUsageStore.js";
 
 const PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
 
@@ -69,8 +71,20 @@ export function startClaudeCodeWatcher() {
       const record = extractUsageRecord(entry, filePath);
       if (record && !seen.has(record.uuid)) {
         seen.add(record.uuid);
-        append("claude-code-usage", record);
-        broadcast("claude-code-usage", record);
+        if (isDeepSeekModel(record.model)) {
+          recordDeepSeekUsage({
+            sourceId: `cc-${record.uuid}`,
+            source: "claude-code",
+            ts: record.ts,
+            model: record.model,
+            inputTokens: record.inputTokens,
+            cacheReadTokens: record.cacheReadTokens,
+            outputTokens: record.outputTokens,
+          });
+        } else {
+          append("claude-code-usage", record);
+          broadcast("claude-code-usage", record);
+        }
       }
 
       const quota = extractQuotaRecord(entry, filePath);

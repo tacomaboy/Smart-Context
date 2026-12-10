@@ -1,9 +1,14 @@
 import { WebSocketServer } from "ws";
+import { isLocalhostOrigin } from "./middleware/security.js";
 
 let wss = null;
 
 export function initWsHub(server) {
-  wss = new WebSocketServer({ server, path: "/ws" });
+  wss = new WebSocketServer({
+    server,
+    path: "/ws",
+    verifyClient: ({ origin }) => isLocalhostOrigin(origin),
+  });
   wss.on("connection", (socket) => {
     socket.send(JSON.stringify({ type: "hello", ts: Date.now() }));
   });

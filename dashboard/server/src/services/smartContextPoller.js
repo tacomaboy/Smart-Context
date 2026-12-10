@@ -1,5 +1,7 @@
 import { append, readLast } from "../store/jsonlStore.js";
 import { broadcast } from "../wsHub.js";
+import { detectProvider } from "../providers/registry.js";
+import { recordDeepSeekUsage } from "./deepseekUsageStore.js";
 
 const POLL_MS = Number(process.env.SMARTCONTEXT_POLL_INTERVAL_MS || 30000);
 const BASE = process.env.SMARTCONTEXT_URL || "http://127.0.0.1:4711";
@@ -41,11 +43,7 @@ function toRecord(row) {
   return {
     id: row.id,
     ts: Math.round(row.ts * 1000),
-    provider: /^gpt|^o\d|codex/i.test(model || "")
-      ? "codex"
-      : /^gemini/i.test(model || "")
-        ? "antigravity"
-        : "claude",
+    provider: detectProvider({ model, note: row.note }),
     model,
     mode: row.mode,
     status: row.status,
@@ -91,6 +89,20 @@ export function startSmartContextPoller() {
       const record = toRecord(row);
       append("smartcontext-requests", record);
       broadcast("smartcontext-requests", record);
+      if (
+        record.provider === "deepseek" &&
+        (record.inputTokens || record.cacheReadTokens || record.outputTokens || record.status === 200)
+      ) {
+        recordDeepSeekUsage({
+          sourceId: `sc-${record.id}`,
+          source: "smartcontext",
+          ts: record.ts,
+          model: record.model || "deepseek",
+          inputTokens: record.inputTokens ?? 0,
+          cacheReadTokens: record.cacheReadTokens ?? 0,
+          outputTokens: record.outputTokens ?? 0,
+        });
+      }
       lastId = row.id;
     }
   }

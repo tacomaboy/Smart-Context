@@ -5,6 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { apiRouter } from "./routes/api.js";
+import { localhostOriginGuard, securityHeadersMiddleware } from "./middleware/security.js";
 import { initWsHub } from "./wsHub.js";
 import { startOllamaPoller } from "./services/ollamaPoller.js";
 import { ollamaProxyMiddleware } from "./services/ollamaProxy.js";
@@ -15,10 +16,12 @@ import { startAntigravityWatcher } from "./services/antigravityWatcher.js";
 import { startClaudePlanWatcher } from "./services/claudePlanWatcher.js";
 import { startClaudePlanLimitsPoller } from "./services/claudePlanLimitsPoller.js";
 import { startSmartContextPoller } from "./services/smartContextPoller.js";
+import { startDeepSeekBalancePoller } from "./services/deepseekBalancePoller.js";
 import { startGpuEnergyMonitor } from "./services/gpuEnergyMonitor.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4700);
+const HOST = process.env.HOST || "127.0.0.1";
 const DASHBOARD_API_PREFIX = "/dashboard-api";
 // Ollama's real namespaces: its native API under /api/* and its
 // OpenAI-compatible API under /v1/*. Everything else on this server belongs
@@ -27,6 +30,7 @@ const DASHBOARD_API_PREFIX = "/dashboard-api";
 const OLLAMA_PREFIXES = ["/api", "/v1"];
 
 const app = express();
+app.use(securityHeadersMiddleware);
 
 // Must run before express.json(): the proxy needs the raw request stream,
 // not a parsed/consumed body.
@@ -42,8 +46,8 @@ app.use((req, res, next) => {
   ollamaProxyMiddleware(req, res);
 });
 
-app.use(express.json());
-app.use(DASHBOARD_API_PREFIX, apiRouter);
+app.use(express.json({ limit: "1mb" }));
+app.use(DASHBOARD_API_PREFIX, localhostOriginGuard, apiRouter);
 
 // Serve the built frontend (client/dist) if present, so a single process
 // can host both the API and the UI on one port -- what the Windows autostart
@@ -64,9 +68,10 @@ startAntigravityWatcher();
 startClaudePlanWatcher();
 startClaudePlanLimitsPoller();
 startSmartContextPoller();
+startDeepSeekBalancePoller();
 startGpuEnergyMonitor();
 
-server.listen(PORT, () => {
-  console.log(`LLM Usage Dash server listening on http://localhost:${PORT}`);
-  console.log(`Point OLLAMA_HOST at this server (http://localhost:${PORT}) to track real Ollama usage.`);
+server.listen(PORT, HOST, () => {
+  console.log(`LLM Usage Dash server listening on http://${HOST}:${PORT}`);
+  console.log(`Point OLLAMA_HOST at this server (http://${HOST}:${PORT}) to track real Ollama usage.`);
 });

@@ -361,11 +361,18 @@ export function OllamaPerfPanel() {
           {cards.map((m) => {
             const isPrimaryOllama = m.source === "ollama" && m.name === primaryOllamaCardName;
             const isCoder = m.source === "llama-server";
+            const baseName = m.name ? m.name.replace(/:latest$/, "") : "";
+            const lastCall =
+              (m.name &&
+                (lastCallByModel[m.name] ??
+                  lastCallByModel[baseName] ??
+                  lastCallByModel[`${baseName}:latest`])) ||
+              null;
             return (
               <ModelCard
                 key={`${m.source}:${m.name}`}
                 m={m}
-                lastCall={lastCallByModel[m.name]}
+                lastCall={lastCall}
                 opState={opForCard(m)}
                 ollamaReachable={!!latest?.reachable}
                 coderCanStart={!!controlStatus?.coderStartScriptConfigured}

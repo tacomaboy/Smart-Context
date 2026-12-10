@@ -44,7 +44,7 @@ function setOp(target, patch) {
   broadcast("local-model-control", getLocalModelControlStatus());
 }
 
-function validateModelName(raw, fallback) {
+export function validateModelName(raw, fallback) {
   if (raw == null || raw === "") return fallback ?? getSmartContextModelName();
   if (typeof raw !== "string") {
     const err = new Error("model must be a string");
@@ -52,7 +52,12 @@ function validateModelName(raw, fallback) {
     throw err;
   }
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 120 || !/^[a-zA-Z0-9._:/-]+$/.test(trimmed)) {
+  if (
+    !trimmed ||
+    trimmed.includes("..") ||
+    trimmed.endsWith("/") ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/.test(trimmed)
+  ) {
     const err = new Error("invalid model name");
     err.statusCode = 400;
     throw err;
@@ -238,6 +243,11 @@ export function startCoderServer(rawModel, { restart = false } = {}) {
   }
   if (!CODER_SERVER_URL || !CODER_START_SCRIPT) {
     const error = "Set CODER_SERVER_URL and CODER_START_SCRIPT in dashboard/server/.env to enable CPU llama-server controls.";
+    return { ok: false, missingScript: true, error, status: getLocalModelControlStatus() };
+  }
+  if (!CODER_START_SCRIPT.toLowerCase().endsWith(".ps1")) {
+    const error = "Configured CODER_START_SCRIPT must be a .ps1 PowerShell script.";
+    setOp("coder", { state: "error", model: fullModel, error });
     return { ok: false, missingScript: true, error, status: getLocalModelControlStatus() };
   }
   if (!fs.existsSync(CODER_START_SCRIPT)) {

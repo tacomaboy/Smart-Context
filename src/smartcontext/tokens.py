@@ -65,6 +65,37 @@ def usage_summary(usage: dict[str, Any] | None) -> dict[str, int]:
     }
 
 
+def openai_chat_usage_summary(usage: dict[str, Any] | None) -> dict[str, int]:
+    """Normalize an OpenAI / DeepSeek Chat Completions ``usage`` object."""
+    usage = usage or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+
+    cached: int
+    if usage.get("prompt_cache_hit_tokens") is not None:
+        cached = int(usage.get("prompt_cache_hit_tokens") or 0)
+    else:
+        flat_cached = usage.get("prompt_tokens_details.cached_tokens")
+        if isinstance(flat_cached, int):
+            cached = flat_cached
+        else:
+            details = usage.get("prompt_tokens_details")
+            cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+
+    if usage.get("prompt_cache_miss_tokens") is not None:
+        fresh = int(usage.get("prompt_cache_miss_tokens") or 0)
+    else:
+        fresh = max(0, prompt_tokens - cached)
+
+    return {
+        "input_tokens": fresh,
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": completion_tokens,
+        "total_prompt_tokens": fresh + cached,
+    }
+
+
 # Billing multipliers relative to base input price, per Anthropic's pricing.
 CACHE_READ_MULTIPLIER = 0.1
 CACHE_WRITE_5M_MULTIPLIER = 1.25
@@ -96,6 +127,10 @@ _MODEL_INPUT_PRICE_PER_TOKEN = {
     "sonnet": 3.00 / 1_000_000,
     "haiku": 1.00 / 1_000_000,
     "fable": 10.00 / 1_000_000,
+    "deepseek-v4-pro": 0.66 / 1_000_000,
+    "deepseek-reasoner": 0.55 / 1_000_000,
+    "deepseek-flash": 0.15 / 1_000_000,
+    "deepseek": 0.27 / 1_000_000,
 }
 _DEFAULT_INPUT_PRICE_PER_TOKEN = 3.00 / 1_000_000  # sonnet-tier fallback for unrecognised models
 

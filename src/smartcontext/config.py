@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 DEFAULT_UPSTREAM = "https://api.anthropic.com"
 # Where Codex sends ChatGPT-plan traffic. Codex appends `/codex/...` to its
 # provider base URL, so `/codex/responses` arriving here forwards to
 # `<this>/codex/responses`.
 DEFAULT_CODEX_UPSTREAM = "https://chatgpt.com/backend-api"
+DEFAULT_DEEPSEEK_ANTHROPIC_UPSTREAM = "https://api.deepseek.com/anthropic"
+DEFAULT_DEEPSEEK_UPSTREAM = "https://api.deepseek.com"
 
 # Ollama's real port; 4700 is the local usage dashboard that proxies to it.
 OLLAMA_PORTS = ("http://localhost:4700", "http://localhost:11434")
@@ -45,6 +48,10 @@ class Settings:
     mode: str = "prune"
     upstream: str = DEFAULT_UPSTREAM
     codex_upstream: str = DEFAULT_CODEX_UPSTREAM
+    deepseek_anthropic_upstream: str = DEFAULT_DEEPSEEK_ANTHROPIC_UPSTREAM
+    deepseek_upstream: str = DEFAULT_DEEPSEEK_UPSTREAM
+    deepseek_mode: str = "prune"
+    deepseek_min_block_chars: int = 4000
     host: str = "127.0.0.1"
     port: int = 4711
 
@@ -74,7 +81,7 @@ class Settings:
     # Only for building fixtures to feed `smart-context sweep` offline.
     capture: bool = False
 
-    # On by default: trim oversized `tools` catalogs before forwarding.
+    # Off by default: trim oversized `tools` catalogs before forwarding.
     trim_tools: bool = False
     max_tools: int = 64
     trim_tools_retry_missing: bool = True
@@ -94,6 +101,9 @@ class Settings:
     # system reminders). Letting the local model elide those can cut the very
     # task being asked. Tool results are the target; this widens it on purpose.
     filter_text_blocks: bool = False
+    control_token: str | None = None
+    max_request_bytes: int = 32 * 1024 * 1024
+    extra_providers: tuple[dict[str, Any], ...] = ()
 
     @property
     def db_path(self) -> Path:
@@ -109,6 +119,14 @@ class Settings:
             mode=os.environ.get("SMARTCONTEXT_MODE", "prune").strip().lower(),
             upstream=os.environ.get("SMARTCONTEXT_UPSTREAM", DEFAULT_UPSTREAM).rstrip("/"),
             codex_upstream=os.environ.get("SMARTCONTEXT_CODEX_UPSTREAM", DEFAULT_CODEX_UPSTREAM).rstrip("/"),
+            deepseek_anthropic_upstream=os.environ.get(
+                "SMARTCONTEXT_DEEPSEEK_ANTHROPIC_UPSTREAM", DEFAULT_DEEPSEEK_ANTHROPIC_UPSTREAM
+            ).rstrip("/"),
+            deepseek_upstream=os.environ.get(
+                "SMARTCONTEXT_DEEPSEEK_UPSTREAM", DEFAULT_DEEPSEEK_UPSTREAM
+            ).rstrip("/"),
+            deepseek_mode=os.environ.get("SMARTCONTEXT_DEEPSEEK_MODE", "prune").strip().lower(),
+            deepseek_min_block_chars=_env_int("SMARTCONTEXT_DEEPSEEK_MIN_BLOCK_CHARS", 4000),
             host=os.environ.get("SMARTCONTEXT_HOST", "127.0.0.1"),
             port=_env_int("SMARTCONTEXT_PORT", 4711),
             min_block_chars=_env_int("SMARTCONTEXT_MIN_BLOCK_CHARS", 0),
@@ -131,17 +149,42 @@ class Settings:
             trim_tools_retry_missing=_env_bool("SMARTCONTEXT_TRIM_TOOLS_RETRY_MISSING", True),
             scan_scope=os.environ.get("SMARTCONTEXT_SCAN_SCOPE", "tail").strip().lower(),
             filter_text_blocks=_env_bool("SMARTCONTEXT_FILTER_TEXT_BLOCKS", False),
+            control_token=(os.environ.get("SMARTCONTEXT_CONTROL_TOKEN") or "").strip() or None,
+            max_request_bytes=_env_int("SMARTCONTEXT_MAX_REQUEST_BYTES", 32 * 1024 * 1024),
+            extra_providers=cls._parse_extra_providers(),
         )
+
+    @staticmethod
+    def _parse_extra_providers() -> tuple[dict[str, Any], ...]:
+        from .providers.registry import parse_extra_providers_json
+
+        return parse_extra_providers_json(os.environ.get("SMARTCONTEXT_EXTRA_PROVIDERS"))
 
     def validate(self) -> None:
         if self.mode not in {"shadow", "prune"}:
             raise ValueError(f"SMARTCONTEXT_MODE must be 'shadow' or 'prune', got {self.mode!r}")
-        for name, url in (("upstream", self.upstream), ("codex upstream", self.codex_upstream)):
+        for name, url in (
+            ("upstream", self.upstream),
+            ("codex upstream", self.codex_upstream),
+            ("deepseek upstream", self.deepseek_upstream),
+            ("deepseek anthropic upstream", self.deepseek_anthropic_upstream),
+        ):
             if url.rstrip("/").startswith(f"http://{self.host}:{self.port}"):
                 raise ValueError(f"{name} points back at this proxy -- that would loop forever")
+        if self.deepseek_mode not in {"inherit", "prune", "shadow"}:
+            raise ValueError(
+                f"SMARTCONTEXT_DEEPSEEK_MODE must be 'inherit', 'prune', or 'shadow', got {self.deepseek_mode!r}"
+            )
+        if self.deepseek_min_block_chars < 0:
+            raise ValueError("SMARTCONTEXT_DEEPSEEK_MIN_BLOCK_CHARS must be >= 0")
         if self.max_tools < 1:
             raise ValueError("SMARTCONTEXT_MAX_TOOLS must be >= 1")
         if self.scan_scope not in {"tail", "full"}:
             raise ValueError(
                 f"SMARTCONTEXT_SCAN_SCOPE must be 'tail' or 'full', got {self.scan_scope!r}"
             )
+        if self.max_request_bytes < 1024:
+            raise ValueError("SMARTCONTEXT_MAX_REQUEST_BYTES must be >= 1024")
+        from .providers.registry import build_provider_registry
+
+        build_provider_registry(self)

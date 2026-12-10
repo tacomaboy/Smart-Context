@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -21,6 +22,7 @@ import httpx
 from .config import OLLAMA_PORTS
 
 log = logging.getLogger("smartcontext.local")
+FALLBACK_RECHECK_S = 30.0
 
 # No literal example index list: gemma3:12b answered a 39-excerpt file read with
 # the prompt's own "[0, 3, 4]" example, which keeps a file's imports and drops
@@ -84,16 +86,30 @@ class LocalModel:
         self.num_ctx = num_ctx
         self._bases = [base] if base else list(OLLAMA_PORTS)
         self._live_base: str | None = None
+        self._fallback_checked_at: float = 0.0
 
     async def _resolve_base(self, client: httpx.AsyncClient) -> str | None:
         """Find a reachable endpoint, preferring the dashboard so calls get logged."""
         if self._live_base:
+            if len(self._bases) > 1 and self._live_base != self._bases[0]:
+                now = time.monotonic()
+                if now - self._fallback_checked_at >= FALLBACK_RECHECK_S:
+                    self._fallback_checked_at = now
+                    try:
+                        resp = await client.get(f"{self._bases[0]}/api/tags", timeout=1.0)
+                        if resp.status_code == 200:
+                            self._live_base = self._bases[0]
+                            log.info("reconnected to preferred Ollama endpoint %s", self._bases[0])
+                    except Exception:
+                        pass
             return self._live_base
-        for base in self._bases:
+        for idx, base in enumerate(self._bases):
             try:
                 resp = await client.get(f"{base}/api/tags", timeout=3.0)
                 if resp.status_code == 200:
                     self._live_base = base
+                    if idx > 0:
+                        self._fallback_checked_at = time.monotonic()
                     return base
             except Exception:
                 continue

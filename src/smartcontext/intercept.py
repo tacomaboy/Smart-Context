@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import os
 import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -50,6 +51,10 @@ def ensure_certs(directory: Path = DEFAULT_DIR) -> tuple[Path, Path, Path]:
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
     directory.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
     ca_cert_path = directory / "ca.pem"
     ca_key_path = directory / "ca-key.pem"
     leaf_cert_path = directory / "leaf.pem"
@@ -64,6 +69,10 @@ def ensure_certs(directory: Path = DEFAULT_DIR) -> tuple[Path, Path, Path]:
                 serialization.NoEncryption(),
             )
         )
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
     if ca_cert_path.exists() and ca_key_path.exists():
         ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())

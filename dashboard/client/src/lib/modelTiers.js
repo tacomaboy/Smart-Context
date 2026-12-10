@@ -1,16 +1,13 @@
+import { PROVIDERS } from "./providers.js";
+
 export const TIERS = [
-  { key: "Fable", color: "var(--tier-fable)" },
-  { key: "Opus", color: "var(--tier-opus)" },
-  { key: "Sonnet", color: "var(--tier-sonnet)" },
-  { key: "Haiku", color: "var(--tier-haiku)" },
-  { key: "Codex", color: "var(--tier-gpt)" },
-  { key: "Antigravity", color: "var(--tier-antigravity)" },
-  { key: "Ollama", color: "var(--tier-ollama)" },
+  ...PROVIDERS.flatMap((p) => p.tiers),
   { key: "Other", color: "var(--tier-other)" },
 ];
 
 export function tierForClaudeModel(model) {
   const m = (model || "").toLowerCase();
+  if (m.includes("deepseek")) return "DeepSeek";
   if (m.includes("opus")) return "Opus";
   if (m.includes("fable")) return "Fable";
   if (m.includes("sonnet")) return "Sonnet";
@@ -18,18 +15,16 @@ export function tierForClaudeModel(model) {
   return "Other";
 }
 
-// Codex runs several models (gpt-5.6-terra, gpt-6-astra, codex-auto-review),
-// but they all bill against the same ChatGPT plan quota, so they collapse into
-// one tier -- the point of the combined charts is vendor/tool share, not a
-// breakdown within one vendor. Per-model detail stays in the Codex panel.
 export function tierForCodexModel() {
   return "Codex";
 }
 
-// Antigravity similarly collapses into one tier in combined charts, with the
-// per-model breakdown shown in the Antigravity Session Usage panel.
 export function tierForAntigravityModel() {
   return "Antigravity";
+}
+
+export function tierForDeepSeekModel() {
+  return "DeepSeek";
 }
 
 // Normalizes each bucket to 100% so the delegation ratio stays readable.

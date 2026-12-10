@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useDashboardLayout } from "./hooks/useDashboardLayout";
 import { CANVAS_PRESETS } from "./lib/layoutDefaults";
+import { HEADER_BRAND_LABELS } from "./lib/providers";
 import { TabBar } from "./components/layout/TabBar";
 import { DashboardGrid } from "./components/layout/DashboardGrid";
 import { CustomizeDrawer } from "./components/layout/CustomizeDrawer";
@@ -47,7 +48,7 @@ function App() {
       <header className="app-header">
         <div className="app-brand">
           <h1>LLM Usage Dash</h1>
-          <span className="app-subtitle muted">Claude &middot; Codex &middot; Antigravity &middot; Ollama</span>
+          <span className="app-subtitle muted">{HEADER_BRAND_LABELS.join(" \u00b7 ")}</span>
         </div>
         <div className="header-controls">
           {saveState === "saving" && <span className="save-pill muted">Saving layout...</span>}

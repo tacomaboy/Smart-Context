@@ -1,8 +1,10 @@
 import express from "express";
 import { append, readJson, readLast, writeJson } from "../store/jsonlStore.js";
 import { broadcast } from "../wsHub.js";
+import { listProviders } from "../providers/registry.js";
 import { refreshAll } from "../services/refreshRegistry.js";
 import { getEnergySummary } from "../services/gpuEnergyMonitor.js";
+import { getDeepSeekBalanceStatus } from "../services/deepseekBalancePoller.js";
 import { getSmartContextHealth, getSmartContextSavings } from "../services/smartContextPoller.js";
 import {
   getLocalModelControlStatus,
@@ -17,7 +19,14 @@ export const apiRouter = express.Router();
 
 const ALLOWED_GRID_COLS = new Set([12, 16, 24]);
 
-function sanitizeLayout(body) {
+export function clampLimit(raw, fallback, max) {
+  if (raw == null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(max, Math.max(1, Math.trunc(n)));
+}
+
+export function sanitizeLayout(body) {
   if (!body || typeof body !== "object" || !Array.isArray(body.tabs) || body.tabs.length === 0) {
     return null;
   }
@@ -33,12 +42,12 @@ function sanitizeLayout(body) {
   }
 
   const tabs = [];
-  for (const tab of body.tabs) {
+  for (const tab of body.tabs.slice(0, 20)) {
     if (!tab || typeof tab.id !== "string" || typeof tab.label !== "string" || !Array.isArray(tab.items)) {
       return null;
     }
     const items = [];
-    for (const item of tab.items) {
+    for (const item of tab.items.slice(0, 50)) {
       if (!item || typeof item.id !== "string") return null;
       const rawSpan = Number(item.colSpan);
       const colSpan = Number.isFinite(rawSpan) ? Math.min(gridCols, Math.max(2, Math.round(rawSpan))) : gridCols;
@@ -58,29 +67,33 @@ function sanitizeLayout(body) {
   };
 }
 
+apiRouter.get("/providers", (req, res) => {
+  res.json({ providers: listProviders() });
+});
+
 apiRouter.post("/refresh", async (req, res) => {
   await refreshAll();
   res.json({ ok: true });
 });
 
 apiRouter.get("/ollama-perf", (req, res) => {
-  res.json(readLast("ollama-perf", Number(req.query.limit) || 500));
+  res.json(readLast("ollama-perf", clampLimit(req.query.limit, 500, 10_000)));
 });
 
 apiRouter.get("/gpu-usage", (req, res) => {
-  res.json(readLast("gpu-usage", Number(req.query.limit) || 500));
+  res.json(readLast("gpu-usage", clampLimit(req.query.limit, 500, 10_000)));
 });
 
 apiRouter.get("/ollama-requests", (req, res) => {
-  res.json(readLast("ollama-requests", Number(req.query.limit) || 500));
+  res.json(readLast("ollama-requests", clampLimit(req.query.limit, 500, 50_000)));
 });
 
 apiRouter.get("/claude-code-usage", (req, res) => {
-  res.json(readLast("claude-code-usage", Number(req.query.limit) || 5000));
+  res.json(readLast("claude-code-usage", clampLimit(req.query.limit, 5000, 200_000)));
 });
 
 apiRouter.get("/codex-usage", (req, res) => {
-  res.json(readLast("codex-usage", Number(req.query.limit) || 5000));
+  res.json(readLast("codex-usage", clampLimit(req.query.limit, 5000, 200_000)));
 });
 
 const DEFAULT_AG_LIMITS = {
@@ -91,7 +104,7 @@ const DEFAULT_AG_LIMITS = {
   customWeekly: false,
 };
 
-function sanitizeAntigravityLimits(body) {
+export function sanitizeAntigravityLimits(body) {
   if (!body || typeof body !== "object") return null;
   const rawLabel = typeof body.planLabel === "string" ? body.planLabel.trim() : "";
   const planLabel = (rawLabel || DEFAULT_AG_LIMITS.planLabel).slice(0, 32);
@@ -116,11 +129,11 @@ function sanitizeAntigravityLimits(body) {
 }
 
 apiRouter.get("/antigravity-usage", (req, res) => {
-  res.json(readLast("antigravity-usage", Number(req.query.limit) || 5000));
+  res.json(readLast("antigravity-usage", clampLimit(req.query.limit, 5000, 200_000)));
 });
 
 apiRouter.get("/antigravity-rate-limits", (req, res) => {
-  res.json(readLast("antigravity-rate-limits", Number(req.query.limit) || 2000));
+  res.json(readLast("antigravity-rate-limits", clampLimit(req.query.limit, 2000, 10_000)));
 });
 
 apiRouter.post("/antigravity-rate-limits", (req, res) => {
@@ -170,7 +183,7 @@ apiRouter.delete("/layout", (req, res) => {
 });
 
 apiRouter.get("/codex-rate-limits", (req, res) => {
-  res.json(readLast("codex-rate-limits", Number(req.query.limit) || 2000));
+  res.json(readLast("codex-rate-limits", clampLimit(req.query.limit, 2000, 10_000)));
 });
 
 apiRouter.get("/gpu-energy", (req, res) => {
@@ -180,19 +193,19 @@ apiRouter.get("/gpu-energy", (req, res) => {
 });
 
 apiRouter.get("/claude-rate-limits", (req, res) => {
-  res.json(readLast("claude-rate-limits", Number(req.query.limit) || 2000));
+  res.json(readLast("claude-rate-limits", clampLimit(req.query.limit, 2000, 10_000)));
 });
 
 apiRouter.get("/claude-plan", (req, res) => {
-  res.json(readLast("claude-plan", Number(req.query.limit) || 1000));
+  res.json(readLast("claude-plan", clampLimit(req.query.limit, 1000, 10_000)));
 });
 
 apiRouter.get("/claude-plan-limits", (req, res) => {
-  res.json(readLast("claude-plan-limits", Number(req.query.limit) || 2000));
+  res.json(readLast("claude-plan-limits", clampLimit(req.query.limit, 2000, 10_000)));
 });
 
 apiRouter.get("/smartcontext-requests", (req, res) => {
-  res.json(readLast("smartcontext-requests", Number(req.query.limit) || 5000));
+  res.json(readLast("smartcontext-requests", clampLimit(req.query.limit, 5000, 50_000)));
 });
 
 apiRouter.get("/smartcontext-health", (req, res) => {
@@ -201,6 +214,17 @@ apiRouter.get("/smartcontext-health", (req, res) => {
 
 apiRouter.get("/smartcontext-savings", (req, res) => {
   res.json(getSmartContextSavings() ?? {});
+});
+
+apiRouter.get("/deepseek-usage", (req, res) => {
+  res.json(readLast("deepseek-usage", clampLimit(req.query.limit, 20000, 200_000)));
+});
+
+apiRouter.get("/deepseek-balance", (req, res) => {
+  res.json({
+    ...getDeepSeekBalanceStatus(),
+    history: readLast("deepseek-balance", clampLimit(req.query.limit, 2000, 10_000)),
+  });
 });
 
 apiRouter.get("/local-models/status", (req, res) => {
