@@ -51,6 +51,17 @@ log = logging.getLogger("smartcontext.pruner")
 
 
 @dataclass
+class TextPruneResult:
+    text: str
+    modified: bool
+    est_before: int
+    est_after: int
+    handles: list[str] = field(default_factory=list)
+    used_local: bool = False
+    note: str = ""
+
+
+@dataclass
 class PruneResult:
     payload: dict[str, Any]
     est_before: int
@@ -507,6 +518,67 @@ class Pruner:
         result.est_after = estimate_responses_tokens(new_payload)
         result.note = _summary_note(result)
         return result
+
+    # ------------------------------------------------- standalone text (hooks)
+
+    async def prune_text(
+        self,
+        text: str,
+        *,
+        task: str,
+        session_key: str,
+        tool_use_id: str | None = None,
+        source: str = "",
+    ) -> TextPruneResult:
+        """Trim one raw tool output string (e.g. from an Antigravity PostToolUse hook).
+
+        Uses the same chunker, local-model relevance judge, SQLite recall store,
+        and fail-open rules as the proxy routes. Because hooks rewrite the output
+        before it enters the client's trajectory, later turns keep those exact
+        bytes automatically without replay.
+        """
+        est_before = estimate_tokens(text)
+        if not text or len(text) < self.settings.min_block_chars:
+            return TextPruneResult(
+                text=text,
+                modified=False,
+                est_before=est_before,
+                est_after=est_before,
+                note="below min_block_chars",
+            )
+
+        decided = await self._decide(text, task, session_key, tool_use_id, source)
+        if decided is None:
+            return TextPruneResult(
+                text=text,
+                modified=False,
+                est_before=est_before,
+                est_after=est_before,
+                note="local model unavailable or kept everything",
+            )
+
+        chunks, keep, handles, used_local = decided
+        after_text = _render_text(chunks, keep, handles)
+        if len(after_text) >= len(text):
+            return TextPruneResult(
+                text=text,
+                modified=False,
+                est_before=est_before,
+                est_after=est_before,
+                used_local=used_local,
+                note="trimmed output not shorter",
+            )
+
+        est_after = estimate_tokens(after_text)
+        return TextPruneResult(
+            text=after_text,
+            modified=True,
+            est_before=est_before,
+            est_after=est_after,
+            handles=handles,
+            used_local=used_local,
+            note="filtered 1 block(s)",
+        )
 
 
 def _summary_note(result: PruneResult) -> str:

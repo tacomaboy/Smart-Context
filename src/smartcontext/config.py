@@ -56,7 +56,7 @@ class Settings:
     keep_budget_chars: int = 1500
     chunk_chars: int = 900
 
-    local_model: str = "gemma3:12b"
+    local_model: str = "gemma4:12b"
     # A model that spills into system RAM is slower but may judge better;
     # SMARTCONTEXT_LOCAL_TIMEOUT_S trades latency for that.
     local_timeout_s: float = 20.0
@@ -114,7 +114,7 @@ class Settings:
             min_block_chars=_env_int("SMARTCONTEXT_MIN_BLOCK_CHARS", 0),
             keep_budget_chars=_env_int("SMARTCONTEXT_KEEP_BUDGET_CHARS", 1500),
             chunk_chars=_env_int("SMARTCONTEXT_CHUNK_CHARS", 900),
-            local_model=os.environ.get("SMARTCONTEXT_LOCAL_MODEL", "gemma3:12b"),
+            local_model=os.environ.get("SMARTCONTEXT_LOCAL_MODEL", "gemma4:12b"),
             local_timeout_s=float(_env_int("SMARTCONTEXT_LOCAL_TIMEOUT_S", 20)),
             local_num_ctx=_env_int("SMARTCONTEXT_LOCAL_NUM_CTX", 32768),
             ollama_base=os.environ.get("SMARTCONTEXT_OLLAMA_BASE") or None,

@@ -59,6 +59,20 @@ def cmd_mcp(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hook(args: argparse.Namespace) -> int:
+    from .antigravity_hook import build_antigravity_configs, main as antigravity_main
+
+    if args.print_config:
+        hooks_cfg, mcp_cfg = build_antigravity_configs()
+        print("=== ~/.gemini/config/hooks.json ===")
+        print(json.dumps(hooks_cfg, indent=2))
+        print()
+        print("=== ~/.gemini/config/mcp_config.json ===")
+        print(json.dumps(mcp_cfg, indent=2))
+        return 0
+    return antigravity_main()
+
+
 def cmd_intercept(args: argparse.Namespace) -> int:
     import asyncio
 
@@ -458,6 +472,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp = sub.add_parser("mcp", help="run the recall MCP server on stdio")
     mcp.set_defaults(func=cmd_mcp)
+
+    hook = sub.add_parser("hook", help="run a client lifecycle hook (e.g. Antigravity PostToolUse)")
+    hook.add_argument("client", choices=["antigravity"], default="antigravity", nargs="?")
+    hook.add_argument(
+        "--print-config",
+        action="store_true",
+        help="print ready-to-use hooks.json and mcp_config.json snippets for ~/.gemini/config/",
+    )
+    hook.set_defaults(func=cmd_hook)
 
     stats = sub.add_parser("stats", help="show cache and token statistics")
     stats.set_defaults(func=cmd_stats)

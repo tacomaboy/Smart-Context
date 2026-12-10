@@ -69,10 +69,10 @@ DEFAULT_FILES = [
     ROOT / "src/smartcontext/cli.py",
     ROOT / "src/smartcontext/bakeoff.py",
     ROOT / "src/smartcontext/local_model.py",
-    ROOT.parent / "ollama-dashboard/server/src/services/codexWatcher.js",
-    ROOT.parent / "ollama-dashboard/server/src/services/claudeCodeWatcher.js",
-    ROOT.parent / "ollama-dashboard/client/src/components/BurndownPanel.jsx",
-    ROOT.parent / "ollama-dashboard/client/src/lib/burndown.js",
+    ROOT / "dashboard/server/src/services/codexWatcher.js",
+    ROOT / "dashboard/server/src/services/claudeCodeWatcher.js",
+    ROOT / "dashboard/client/src/components/panels/limits/ClaudeBurndownPanel.jsx",
+    ROOT / "dashboard/client/src/lib/burndown.js",
 ]
 
 _DEF = re.compile(

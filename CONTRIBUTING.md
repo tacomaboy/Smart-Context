@@ -18,13 +18,20 @@ Thanks for contributing.
    uv pip install -e ".[dev,mcp]"
    ```
 
-2. Run tests:
+2. Run Python tests:
 
    ```bash
    uv run pytest -q
    ```
 
-3. Optional quick checks during development:
+3. Optional dashboard setup & checks (under `dashboard/`):
+
+   ```bash
+   cd dashboard/server && npm install
+   cd ../client && npm install && npm run lint && npm run build
+   ```
+
+4. Optional quick checks during development:
 
    ```bash
    uv run smart-context doctor

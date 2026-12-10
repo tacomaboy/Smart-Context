@@ -71,7 +71,7 @@ class LocalDecision:
 class LocalModel:
     def __init__(
         self,
-        model: str = "gemma3:12b",
+        model: str = "gemma4:12b",
         base: str | None = None,
         timeout_s: float = 20.0,
         num_ctx: int = 32768,

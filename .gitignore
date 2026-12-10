@@ -9,3 +9,11 @@ build/
 *.db
 *.db-wal
 *.db-shm
+
+# Dashboard / Node
+node_modules/
+dashboard/client/dist/
+dashboard/server/data/
+dashboard/server/.env
+.claude/
+*.log

@@ -23,7 +23,9 @@
 #>
 param(
     [int]$Port = 4711,
-    [int]$IntervalSeconds = 30
+    [int]$DashboardPort = 4700,
+    [int]$IntervalSeconds = 30,
+    [switch]$NoDashboard
 )
 
 $created = $false
@@ -35,6 +37,12 @@ $services = @(
     @{ Name = 'Smart Context'; Port = $Port; Launcher = (Join-Path $root 'start-hidden.vbs'); MissesBeforeRestart = 2; Misses = 0 },
     @{ Name = 'intercept proxy'; Port = 4712; Launcher = (Join-Path $root 'start-intercept-hidden.vbs'); MissesBeforeRestart = 1; Misses = 0 }
 )
+$dashServerModules = Join-Path $root 'dashboard\server\node_modules'
+$dashClientDist = Join-Path $root 'dashboard\client\dist'
+$dashLauncher = Join-Path $root 'dashboard\start-hidden.vbs'
+if (-not $NoDashboard -and (Test-Path $dashServerModules) -and (Test-Path $dashClientDist) -and (Test-Path $dashLauncher)) {
+    $services += @{ Name = 'LLM Usage Dash'; Port = $DashboardPort; Launcher = $dashLauncher; MissesBeforeRestart = 2; Misses = 0 }
+}
 $log = Join-Path $env:USERPROFILE '.smartcontext\watchdog.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 

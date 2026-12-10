@@ -56,6 +56,7 @@ _SKIP_RESPONSE_HEADERS = {
 def _runtime_config_snapshot(settings: Settings) -> dict[str, Any]:
     return {
         "mode": settings.mode,
+        "local_model": settings.local_model,
         "min_block_chars": settings.min_block_chars,
         "keep_budget_chars": settings.keep_budget_chars,
         "chunk_chars": settings.chunk_chars,
@@ -195,6 +196,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if mode not in {"shadow", "prune"}:
                     raise ValueError("mode must be 'shadow' or 'prune'")
                 updates["mode"] = mode
+            if "local_model" in body:
+                raw_model = body["local_model"]
+                if not isinstance(raw_model, str):
+                    raise ValueError("local_model must be a string")
+                model_name = raw_model.strip()
+                if not model_name or len(model_name) > 120 or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model_name):
+                    raise ValueError("invalid local_model name")
+                updates["local_model"] = model_name
             if "min_block_chars" in body:
                 updates["min_block_chars"] = _coerce_int("min_block_chars", body["min_block_chars"], minimum=0)
             if "keep_budget_chars" in body:
@@ -222,9 +231,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for key, value in updates.items():
                 setattr(settings, key, value)
             settings.validate()
+            app.state.local.model = settings.local_model
         except Exception as exc:  # noqa: BLE001 - restore prior values on any validation failure
             for key, value in before.items():
                 setattr(settings, key, value)
+            app.state.local.model = settings.local_model
             return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
         return {"ok": True, "updated": updates, "config": _runtime_config_snapshot(settings)}
@@ -287,6 +298,134 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for c in results
             ]
         }
+
+    @app.post("/_smartcontext/prune-text")
+    async def prune_text_endpoint(request: Request) -> Response:
+        """Trim a single tool output string for hook-based clients (e.g. Antigravity)."""
+        started = time.perf_counter()
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid JSON body"})
+        if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "error": "JSON body must be an object with string field 'text'"},
+            )
+
+        text = body["text"]
+        task = str(body.get("task") or "")[:2500]
+        source = str(body.get("source") or "")[:600]
+        session_key = str(body.get("session_key") or "hook")[:64]
+        tool_use_id = str(body["tool_use_id"]) if body.get("tool_use_id") is not None else None
+        model = str(body.get("model") or "antigravity")
+        client_tag = str(body.get("client") or "antigravity").strip() or "antigravity"
+        est_before = estimate_tokens(text)
+
+        if len(text) < settings.min_block_chars:
+            return JSONResponse(
+                content={
+                    "ok": True,
+                    "modified": False,
+                    "text": text,
+                    "handles": [],
+                    "est_tokens_before": est_before,
+                    "est_tokens_after": est_before,
+                    "local_model_used": False,
+                    "note": f"{client_tag} | below min_block_chars",
+                }
+            )
+
+        record: dict[str, Any] = {
+            "ts": time.time(),
+            "session_key": session_key,
+            "model": model,
+            "mode": settings.mode,
+            "streaming": 0,
+            "status": 200,
+            "est_tokens_before": est_before,
+            "est_tokens_after": est_before,
+            "blocks_filtered": 0,
+            "local_model_used": 0,
+            "note": client_tag,
+            "latest_user_turn": task[:1600] if task else None,
+            "tool_trim_tokens_saved_est": 0,
+        }
+
+        if settings.mode != "prune":
+            record["note"] = f"{client_tag} | shadow mode: measured only"
+            record["latency_local_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            app.state.store.log_request(record)
+            return JSONResponse(
+                content={
+                    "ok": True,
+                    "modified": False,
+                    "text": text,
+                    "handles": [],
+                    "est_tokens_before": est_before,
+                    "est_tokens_after": est_before,
+                    "local_model_used": False,
+                    "note": record["note"],
+                }
+            )
+
+        try:
+            result = await app.state.pruner.prune_text(
+                text,
+                task=task,
+                session_key=session_key,
+                tool_use_id=tool_use_id,
+                source=source,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail open
+            log.exception("hook text pruning failed; returning original text")
+            record["note"] = f"{client_tag} | prune error, passed through: {exc}"
+            record["latency_local_ms"] = round((time.perf_counter() - started) * 1000, 1)
+            app.state.store.log_request(record)
+            return JSONResponse(
+                content={
+                    "ok": True,
+                    "modified": False,
+                    "text": text,
+                    "handles": [],
+                    "est_tokens_before": est_before,
+                    "est_tokens_after": est_before,
+                    "local_model_used": False,
+                    "note": record["note"],
+                }
+            )
+
+        record["est_tokens_after"] = result.est_after
+        record["blocks_filtered"] = 1 if result.modified else 0
+        record["local_model_used"] = int(result.used_local)
+        record["note"] = f"{client_tag} | {result.note}" if result.note else client_tag
+        record["latency_local_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        if result.modified:
+            record["prune_details"] = [
+                {
+                    "message_index": 0,
+                    "block_index": 0,
+                    "tool_use_id": tool_use_id,
+                    "before_text": text,
+                    "after_text": result.text,
+                    "handles": result.handles,
+                    "before_tokens_est": result.est_before,
+                    "after_tokens_est": result.est_after,
+                }
+            ]
+        app.state.store.log_request(record)
+        return JSONResponse(
+            content={
+                "ok": True,
+                "modified": result.modified,
+                "text": result.text,
+                "handles": result.handles,
+                "est_tokens_before": result.est_before,
+                "est_tokens_after": result.est_after,
+                "local_model_used": result.used_local,
+                "note": record["note"],
+            }
+        )
 
     # -------------------------------------------------------------- proxy
 
@@ -451,6 +590,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
     )
     async def passthrough(request: Request, path: str) -> Response:
+        if path == "_smartcontext" or path.startswith("_smartcontext/"):
+            return JSONResponse(status_code=404, content={"ok": False, "error": "unknown control endpoint"})
         raw = await request.body()
         return await _forward(app, request, raw, streaming=False, record=None)
 

@@ -1,24 +1,22 @@
-# Smart Context
+# Smart Context + LLM Usage Dash
 
-Smart Context makes your AI coding tools cheaper to run.
+Smart Context makes your AI coding tools cheaper to run, paired with **LLM Usage Dash** — a modular live usage, rate-limit burndown, context-pruning, and local-model dashboard.
 
-When Claude Code or Codex runs a command or reads a file, the whole output is sent
-back to the AI on every later turn. Most of that output is noise. Smart Context sits
-between your tool and the AI company. A small AI model on your own computer reads
-each big output and removes the parts that don't matter for what you're doing. The
-AI company then gets a shorter request, so you use less of your plan or budget.
+When Claude Code, Codex, or Antigravity runs a command or reads a file, the whole output is sent back to the AI on every later turn. Most of that output is noise. Smart Context sits between your tool and the AI provider. A small AI model on your own computer (`gemma4:12b` by default) reads each big output and removes the parts that don't matter for what you're doing. The AI provider then gets a shorter request, so you use less of your plan or budget.
 
-Nothing is lost. Everything it removes is kept on your computer, and the AI can ask
-for it back.
+Nothing is lost. Everything it removes is kept on your computer, and the AI can ask for it back.
 
 | Tool | Works? |
 | --- | --- |
 | Claude Code in a terminal (`claude`) | Yes |
 | Anything else that uses the Anthropic API (SDKs, scripts) | Yes |
 | Codex (terminal and desktop app) | Yes |
+| Antigravity (CLI, desktop app, IDE) | Yes (via `PostToolUse` hook + MCP) |
 | Claude desktop app, Code tab | Yes, with an extra step (advanced) |
 | Plain chat in the Claude app or on claude.ai | No. They don't use the API. |
 | Claude through Amazon Bedrock or Google Vertex | No. Not supported yet. |
+
+> **Repository layout:** the Python proxy (`src/smartcontext/`) runs on `127.0.0.1:4711` (optional desktop intercept on `:4712`), and the full React/Node **LLM Usage Dash** lives under [`dashboard/`](dashboard/README.md) on `http://localhost:4700`. Both are optional to run together — you can use Smart Context standalone without Node, or launch both with one watchdog.
 
 ## What to expect
 
@@ -56,9 +54,8 @@ the model it can run:
 
 | Memory | Local model | Notes |
 | --- | --- | --- |
-| 36 GB or more | `qwen3.8:27b` | Best trimming in our tests |
-| 24 to 32 GB | `qwen2.5:14b` | Trims a bit less |
-| 16 GB | `gemma3:12b` | Trims the least. Close other big apps. |
+| 36 GB or more | `qwen3.8:27b` | Highest cut on large unified memory |
+| 16 to 32 GB | `gemma4:12b` | Best speed/accuracy balance (83.6% safe cut, ~2.6s median) |
 
 You need [Homebrew](https://brew.sh). Then, in Terminal:
 
@@ -66,6 +63,8 @@ You need [Homebrew](https://brew.sh). Then, in Terminal:
 git clone https://github.com/tacomaboy/Smart-Context.git ~/smart-context
 cd ~/smart-context
 ./tools/install-macos.sh
+# Or include the full LLM Usage Dash on http://localhost:4700:
+./tools/install-macos.sh --with-dashboard
 ```
 
 The script:
@@ -90,11 +89,19 @@ To use a different model, run `SMARTCONTEXT_LOCAL_MODEL=qwen2.5:14b
 
 You need an NVIDIA GPU with 12 GB of memory or more for good speed. Pick a model:
 
-| GPU memory | Local model |
-| --- | --- |
-| 16 GB or more | `qwen3.8:27b` |
-| 12 to 16 GB | `qwen2.5:14b` |
-| Less than 12 GB | `gemma3:12b` |
+| GPU memory | Local model | Notes |
+| --- | --- | --- |
+| 16 GB or more | `gemma4:12b` | **Recommended:** 100% GPU-resident, 83.6% avg safe cut, 0 lost answers, ~2.6s median |
+| 24 GB or more | `qwen3.8:27b` | Fits completely on 24 GB+ GPUs (spills to RAM on 16 GB cards) |
+| Less than 12 GB | `qwen3.5:9b` | Smaller footprint (~6.6 GB) |
+
+On a 16 GB GPU, enabling Ollama Flash Attention and `q8_0` KV cache keeps 32K context comfortably in VRAM:
+
+```powershell
+[Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
+[Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
+[Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", "1", "User")
+```
 
 In PowerShell:
 
@@ -103,13 +110,23 @@ winget install Ollama.Ollama
 winget install astral-sh.uv
 git clone https://github.com/tacomaboy/Smart-Context.git
 cd Smart-Context
-ollama pull qwen3.8:27b
+ollama pull gemma4:12b
 uv venv
 uv pip install -e ".[mcp]"
 ```
 
 If you picked a different model, open `start-server.bat` in Notepad and change
-`qwen3.8:27b` on the `SMARTCONTEXT_LOCAL_MODEL` line.
+`gemma4:12b` on the `SMARTCONTEXT_LOCAL_MODEL` line (or switch it live from **Local Models Live** in the dashboard).
+
+### Optional: install LLM Usage Dash (port 4700)
+
+Requires [Node.js](https://nodejs.org/) 20+. Once built, `tools\watchdog.ps1` automatically launches and monitors the dashboard alongside Smart Context:
+
+```powershell
+cd dashboard\server; npm install
+cd ..\client; npm install; npm run build
+cd ..\..
+```
 
 Make it start with Windows and restart if it ever stops. Run this inside the
 `Smart-Context` folder:
@@ -171,11 +188,29 @@ args = ["run", "--no-sync", "--directory", "/path/to/smart-context", "smart-cont
 Restart Codex. This route is for Codex signed in with ChatGPT. Codex with an
 OpenAI API key isn't supported yet.
 
+## Connect Antigravity (CLI, Desktop App, IDE)
+
+Antigravity integrates via a `PostToolUse` lifecycle hook (which trims oversized
+tool outputs before they enter Gemini's context) plus Smart Context's MCP server
+for recall. Because tool outputs are trimmed once at ingress inside Antigravity's
+own trajectory, prompt caching stays intact automatically.
+
+Print the exact config snippets for your machine from the Smart Context folder:
+
+```powershell
+uv run --no-sync smart-context hook antigravity --print-config
+```
+
+Merge the two blocks into `%USERPROFILE%\.gemini\config\hooks.json` and
+`%USERPROFILE%\.gemini\config\mcp_config.json` (Unix: `~/.gemini/config/`), then
+start a new Antigravity session. Make sure Smart Context is running on
+`127.0.0.1:4711`; if it is ever down or times out, the hook fails open and leaves
+tool outputs untouched.
+
 ## Is it working?
 
-Open <http://127.0.0.1:4711/dashboard>. It shows every request that went through
-and how much was removed. Or run `uv run smart-context stats` in the Smart Context
-folder.
+- **Built-in mini dashboard:** <http://127.0.0.1:4711/dashboard> (or `uv run smart-context stats` in the repo root).
+- **Full LLM Usage Dash:** <http://localhost:4700> (when `dashboard/` is built — see [dashboard/README.md](dashboard/README.md) for all modular tabs, rate-limit burndowns, Antigravity/Claude/Codex trackers, GPU energy accounting, and local model controls).
 
 ## Claude desktop app (advanced, optional)
 

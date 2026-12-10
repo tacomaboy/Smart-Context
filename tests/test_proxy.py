@@ -249,6 +249,22 @@ def test_runtime_config_endpoint_rejects_invalid_values(harness):
     assert app.state.settings.min_block_chars == before
 
 
+def test_runtime_config_updates_local_model_live(harness):
+    client, _, app = harness
+    resp = client.post("/_smartcontext/config", json={"local_model": "gemma4:12b"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["config"]["local_model"] == "gemma4:12b"
+    assert app.state.settings.local_model == "gemma4:12b"
+    assert app.state.local.model == "gemma4:12b"
+    assert client.get("/_smartcontext/health").json()["local_model"] == "gemma4:12b"
+
+    bad = client.post("/_smartcontext/config", json={"local_model": "bad model; rm -rf"})
+    assert bad.status_code == 400
+    assert app.state.local.model == "gemma4:12b"
+
+
 def test_effective_multiplier_is_one_when_nothing_is_elided(harness):
     client, _, _ = harness
     client.post("/v1/messages", json={"model": "m", "messages": []})
