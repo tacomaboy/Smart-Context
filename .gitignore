@@ -16,4 +16,6 @@ dashboard/client/dist/
 dashboard/server/data/
 dashboard/server/.env
 .claude/
+.superpowers/
+ensemble-mcp/.env*
 *.log

@@ -18,7 +18,7 @@ Nothing is lost. Everything it removes is kept on your computer, and the AI can 
 | Plain chat in the Claude app or on claude.ai | No. They don't use the API. |
 | Claude through Amazon Bedrock or Google Vertex | No. Not supported yet. |
 
-> **Repository layout:** the Python proxy (`src/smartcontext/`) runs on `127.0.0.1:4711` (optional desktop intercept on `:4712`), and the full React/Node **LLM Usage Dash** lives under [`dashboard/`](dashboard/README.md) on `http://localhost:4700`. Both are optional to run together — you can use Smart Context standalone without Node, or launch both with one watchdog.
+> **Repository layout:** the Python proxy (`src/smartcontext/`) runs on `127.0.0.1:4711` (optional desktop intercept on `:4712`), the React/Node **LLM Usage Dash** lives under [`dashboard/`](dashboard/README.md) on `http://localhost:4700`, and the multi-model **Ensemble MCP** server lives under [`ensemble-mcp/`](ensemble-mcp/README.md). Each piece can run independently or together.
 
 ## What to expect
 

@@ -1,0 +1,16 @@
+{
+  "default_orchestrator": "claude",
+  "prices": {
+    "_note": "check https://api-docs.deepseek.com/quick_start/pricing",
+    "_units": "USD per 1M tokens at peak rates (upper bound); off-peak is half price",
+    "deepseek-flash": { "in": 0.3, "in_cached": 0.006, "out": 1.2 },
+    "deepseek-v4-pro": { "in": 1.32, "in_cached": 0.044, "out": 3.96 }
+  },
+  "timeouts": {
+    "run_local_ms": 1800000,
+    "run_ms": 1200000,
+    "queue_ms": 1800000,
+    "agent_ms": 1800000,
+    "chat_ms": 300000
+  }
+}

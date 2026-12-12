@@ -60,7 +60,7 @@ function callsLogPath() {
 export function loadEnsembleAgents() {
   const file =
     process.env.ENSEMBLE_AGENTS_FILE ||
-    path.resolve(__dirname, "..", "..", "..", "..", "..", "ensemble-mcp", "agents.json");
+    path.resolve(__dirname, "..", "..", "..", "..", "ensemble-mcp", "agents.json");
   try {
     const arr = JSON.parse(fs.readFileSync(file, "utf8"));
     if (Array.isArray(arr) && arr.length) return arr;
@@ -71,7 +71,7 @@ export function loadEnsembleAgents() {
 }
 
 function loadDefaultOrchestrator() {
-  const file = path.resolve(__dirname, "..", "..", "..", "..", "..", "ensemble-mcp", "config.json");
+  const file = path.resolve(__dirname, "..", "..", "..", "..", "ensemble-mcp", "config.json");
   try {
     const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
     if (typeof cfg?.default_orchestrator === "string" && cfg.default_orchestrator.trim()) {
