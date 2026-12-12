@@ -20,6 +20,9 @@ import { OllamaRequestsPanel } from "../components/panels/local/OllamaRequestsPa
 import { GpuUsagePanel } from "../components/panels/local/GpuUsagePanel";
 import { GpuMemoryPanel } from "../components/panels/local/GpuMemoryPanel";
 import { GpuEnergyPanel } from "../components/panels/local/GpuEnergyPanel";
+import { EnsemblePresetPanel } from "../components/panels/tuning/EnsemblePresetPanel";
+import { EnsembleAgentsPanel } from "../components/panels/tuning/EnsembleAgentsPanel";
+import { EnsembleRulesPanel } from "../components/panels/tuning/EnsembleRulesPanel";
 
 const COMPONENTS_BY_ID = {
   "usage-burn-rate": UsageBurnRatePanel,
@@ -43,6 +46,9 @@ const COMPONENTS_BY_ID = {
   "gpu-memory": GpuMemoryPanel,
   "ollama-requests": OllamaRequestsPanel,
   "gpu-energy": GpuEnergyPanel,
+  "ensemble-preset": EnsemblePresetPanel,
+  "ensemble-agents": EnsembleAgentsPanel,
+  "ensemble-rules": EnsembleRulesPanel,
 };
 
 export const PANELS = PANEL_META.map((meta) => ({

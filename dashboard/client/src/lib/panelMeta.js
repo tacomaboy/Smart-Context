@@ -174,6 +174,32 @@ export const PANEL_META = [
     defaultColSpan: 12,
     minColSpan: 3,
   },
+
+  // Tuning
+  {
+    id: "ensemble-preset",
+    title: "Quality vs. Cost Dial",
+    description: "Routing preset, Quality vs. Cost Savings dial, default orchestrator, and guide policy preview",
+    defaultTab: "tuning",
+    defaultColSpan: 6,
+    minColSpan: 4,
+  },
+  {
+    id: "ensemble-agents",
+    title: "Agent Availability & Cooldowns",
+    description: "Per-agent enable/cooldown toggles, local slot status, and recent acceptance stats",
+    defaultTab: "tuning",
+    defaultColSpan: 6,
+    minColSpan: 4,
+  },
+  {
+    id: "ensemble-rules",
+    title: "Task Profiles & Escalation Rules",
+    description: "Task profile agent biases, escalation thresholds, and route classifier fallback",
+    defaultTab: "tuning",
+    defaultColSpan: 12,
+    minColSpan: 4,
+  },
 ];
 
 export const PANEL_META_BY_ID = Object.fromEntries(PANEL_META.map((p) => [p.id, p]));

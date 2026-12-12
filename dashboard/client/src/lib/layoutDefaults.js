@@ -1,6 +1,6 @@
 import { PANEL_META as PANELS, PANEL_META_BY_ID as PANELS_BY_ID } from "./panelMeta.js";
 
-export const LAYOUT_VERSION = 6;
+export const LAYOUT_VERSION = 7;
 const V2_NEW_PANELS = ["smartcontext-models", "smartcontext-timeline"];
 const V3_BURNDOWN_SPLIT = ["burndown-claude", "burndown-codex", "burndown-antigravity"];
 const V4_NEW_PANELS = ["antigravity-plan-limits"];
@@ -12,6 +12,7 @@ export const DEFAULT_TABS = [
   { id: "limits", label: "Limits" },
   { id: "smartcontext", label: "SmartContext" },
   { id: "local", label: "LocalModels" },
+  { id: "tuning", label: "Tuning" },
 ];
 
 export const CANVAS_PRESETS = [
@@ -145,6 +146,12 @@ export function normalizeLayout(raw) {
       targetTab.items.push(nextItem);
     }
     seenPanels.add(id);
+  }
+
+  if (rawVersion < 7 && !tabs.some((t) => t.id === "tuning")) {
+    const tuningItems = createDefaultTabItems("tuning", gridCols).filter((it) => !seenPanels.has(it.id));
+    for (const it of tuningItems) seenPanels.add(it.id);
+    tabs.push({ id: "tuning", label: "Tuning", items: tuningItems });
   }
 
   const activeTab = tabs.some((t) => t.id === raw.activeTab) ? raw.activeTab : tabs[0].id;

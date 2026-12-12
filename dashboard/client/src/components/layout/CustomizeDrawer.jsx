@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CANVAS_PRESETS, GRID_COL_OPTIONS } from "../../lib/layoutDefaults";
 import { PANELS } from "../../lib/panelRegistry";
 
@@ -12,6 +13,7 @@ export function CustomizeDrawer({
   onResetTab,
   onResetAll,
 }) {
+  const [query, setQuery] = useState("");
   if (!open) return null;
 
   const panelLocation = new Map();
@@ -20,6 +22,20 @@ export function CustomizeDrawer({
       panelLocation.set(item.id, tab.id);
     }
   }
+  const tabLabelById = new Map(layout.tabs.map((t) => [t.id, t.label]));
+  const trimmed = query.trim().toLowerCase();
+  const filteredPanels = trimmed
+    ? PANELS.filter((panel) => {
+        const currentTabId = panelLocation.get(panel.id) ?? "hidden";
+        const tabLabel = currentTabId === "hidden" ? "hidden" : (tabLabelById.get(currentTabId) ?? currentTabId);
+        return (
+          panel.title.toLowerCase().includes(trimmed) ||
+          panel.description.toLowerCase().includes(trimmed) ||
+          panel.id.toLowerCase().includes(trimmed) ||
+          tabLabel.toLowerCase().includes(trimmed)
+        );
+      })
+    : PANELS;
 
   const activeTabObj = layout.tabs.find((t) => t.id === layout.activeTab) ?? layout.tabs[0];
   const sliderWidth = layout.canvasWidth === "full" ? 3840 : Math.min(3840, Math.max(1000, layout.canvasWidth));
@@ -103,37 +119,60 @@ export function CustomizeDrawer({
         </p>
 
         <div className="drawer-section">
-          <h3>Modules ({PANELS.length})</h3>
+          <h3>
+            Modules ({trimmed ? `${filteredPanels.length} of ${PANELS.length}` : PANELS.length})
+          </h3>
+          <div className="module-search-bar">
+            <input
+              type="search"
+              className="module-search-input"
+              placeholder="Search modules by name, description, or tab..."
+              aria-label="Search modules"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {query && (
+              <button type="button" className="panel-action-btn" onClick={() => setQuery("")}>
+                Clear
+              </button>
+            )}
+          </div>
           <div className="module-list">
-            {PANELS.map((panel) => {
-              const currentTabId = panelLocation.get(panel.id) ?? "hidden";
-              const isHidden = currentTabId === "hidden";
-              return (
-                <div key={panel.id} className={`module-row${isHidden ? " is-hidden" : ""}`}>
-                  <div className="module-info">
-                    <div className="module-title">{panel.title}</div>
-                    <div className="module-desc muted">{panel.description}</div>
+            {filteredPanels.length === 0 ? (
+              <p className="muted" style={{ margin: "6px 0" }}>
+                No modules match &ldquo;{query.trim()}&rdquo;.
+              </p>
+            ) : (
+              filteredPanels.map((panel) => {
+                const currentTabId = panelLocation.get(panel.id) ?? "hidden";
+                const isHidden = currentTabId === "hidden";
+                return (
+                  <div key={panel.id} className={`module-row${isHidden ? " is-hidden" : ""}`}>
+                    <div className="module-info">
+                      <div className="module-title">{panel.title}</div>
+                      <div className="module-desc muted">{panel.description}</div>
+                    </div>
+                    <select
+                      className="module-select"
+                      aria-label={`Tab assignment for ${panel.title}`}
+                      value={currentTabId}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        if (next === "hidden") onHide(panel.id);
+                        else onMoveToTab(panel.id, next);
+                      }}
+                    >
+                      <option value="hidden">Hidden</option>
+                      {layout.tabs.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <select
-                    className="module-select"
-                    aria-label={`Tab assignment for ${panel.title}`}
-                    value={currentTabId}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      if (next === "hidden") onHide(panel.id);
-                      else onMoveToTab(panel.id, next);
-                    }}
-                  >
-                    <option value="hidden">Hidden</option>
-                    {layout.tabs.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </div>
 

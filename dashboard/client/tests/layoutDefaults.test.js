@@ -59,5 +59,8 @@ describe("dashboard layout defaults and version migrations", () => {
 
     const localIds = migrated.tabs.find((t) => t.id === "local").items.map((i) => i.id);
     assert.deepEqual(localIds.slice(0, 2), ["gpu-usage", "gpu-memory"]);
+
+    const tuningIds = migrated.tabs.find((t) => t.id === "tuning").items.map((i) => i.id);
+    assert.deepEqual(tuningIds, ["ensemble-preset", "ensemble-agents", "ensemble-rules"]);
   });
 });

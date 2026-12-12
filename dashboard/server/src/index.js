@@ -18,6 +18,7 @@ import { startClaudePlanLimitsPoller } from "./services/claudePlanLimitsPoller.j
 import { startSmartContextPoller } from "./services/smartContextPoller.js";
 import { startDeepSeekBalancePoller } from "./services/deepseekBalancePoller.js";
 import { startGpuEnergyMonitor } from "./services/gpuEnergyMonitor.js";
+import { startEnsembleCallsWatcher } from "./services/ensembleTuning.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4700);
@@ -70,6 +71,7 @@ startClaudePlanLimitsPoller();
 startSmartContextPoller();
 startDeepSeekBalancePoller();
 startGpuEnergyMonitor();
+startEnsembleCallsWatcher();
 
 server.listen(PORT, HOST, () => {
   console.log(`LLM Usage Dash server listening on http://${HOST}:${PORT}`);

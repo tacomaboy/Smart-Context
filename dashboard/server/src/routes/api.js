@@ -14,6 +14,13 @@ import {
   stopCoderServer,
   stopOllamaModel,
 } from "../services/localModelControl.js";
+import {
+  applyTuningPreset,
+  computeEnsembleStats,
+  getTuningPayload,
+  saveTuningPayload,
+  setAgentCooldown,
+} from "../services/ensembleTuning.js";
 
 export const apiRouter = express.Router();
 
@@ -273,4 +280,52 @@ apiRouter.post("/local-models/coder/stop", (req, res) => {
   const result = stopCoderServer();
   if (result.busy) return res.status(409).json(result);
   res.status(202).json(result);
+});
+
+apiRouter.get("/ensemble/tuning", async (req, res) => {
+  try {
+    res.json(await getTuningPayload());
+  } catch (err) {
+    res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+apiRouter.put("/ensemble/tuning", async (req, res) => {
+  try {
+    const payload = await saveTuningPayload(req.body);
+    broadcast("ensemble-tuning", payload);
+    res.json(payload);
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: String(err.message || err) });
+  }
+});
+
+apiRouter.post("/ensemble/tuning/preset", async (req, res) => {
+  try {
+    const payload = await applyTuningPreset(req.body?.preset);
+    broadcast("ensemble-tuning", payload);
+    res.json(payload);
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: String(err.message || err) });
+  }
+});
+
+apiRouter.post("/ensemble/tuning/agent/:id/cooldown", async (req, res) => {
+  try {
+    const payload = await setAgentCooldown(req.params.id, req.body ?? {});
+    broadcast("ensemble-tuning", payload);
+    res.json(payload);
+  } catch (err) {
+    res.status(err.statusCode || 400).json({ error: String(err.message || err) });
+  }
+});
+
+apiRouter.get("/ensemble/stats", (req, res) => {
+  try {
+    const since = typeof req.query.since === "string" ? req.query.since : undefined;
+    const agent = typeof req.query.agent === "string" ? req.query.agent : undefined;
+    res.json({ stats: computeEnsembleStats({ since, agent }) });
+  } catch (err) {
+    res.status(500).json({ error: String(err.message || err) });
+  }
 });
