@@ -10,6 +10,7 @@ import {
   findDemotedAgents,
   loadTuning,
   renderGuidePolicy,
+  resolveDeepseekModel,
   sanitizeTuning,
   saveTuning,
 } from '../src/tuning.js';
@@ -103,7 +104,43 @@ test('findDemotedAgents and renderGuidePolicy reflect live state', () => {
   t.agents.claude = { enabled: false, disabled_until: null, note: 'out of tokens' };
   const md = renderGuidePolicy(t, { stats, localBusy: true });
   assert.match(md, /Preset: `savings`/);
+  assert.match(md, /DeepSeek model: `auto`/);
   assert.match(md, /BUSY/);
   assert.match(md, /`claude`: disabled manually \(out of tokens\)/);
   assert.match(md, /Low-acceptance demotions: `local-agent` \(40% over 6\)/);
+});
+
+test('deepseek_model validates, persists across presets, and resolves cleanly', () => {
+  assert.equal(loadTuning().deepseek_model, 'auto');
+  assert.equal(sanitizeTuning({ deepseek_model: 'bogus' }).deepseek_model, 'auto');
+
+  const proPinned = saveTuning({ deepseek_model: 'deepseek-v4-pro' });
+  assert.equal(proPinned.deepseek_model, 'deepseek-v4-pro');
+  assert.equal(applyPreset(proPinned, 'savings').deepseek_model, 'deepseek-v4-pro');
+  assert.match(renderGuidePolicy(proPinned), /DeepSeek model: `deepseek-v4-pro` \(pinned/);
+
+  // Auto mode resolution rules
+  const savings = applyPreset(DEFAULT_TUNING, 'savings');
+  const balanced = applyPreset(DEFAULT_TUNING, 'balanced');
+  const quality = applyPreset(DEFAULT_TUNING, 'quality');
+
+  assert.equal(resolveDeepseekModel(savings, { tool: 'delegate' }), 'deepseek-flash');
+  assert.equal(resolveDeepseekModel(savings, { tool: 'review' }), 'deepseek-v4-pro');
+  assert.equal(resolveDeepseekModel(savings, { tool: 'council' }), 'deepseek-v4-pro');
+  assert.equal(resolveDeepseekModel(savings, { tool: 'consult' }), 'deepseek-v4-pro');
+
+  assert.equal(resolveDeepseekModel(balanced, { tool: 'delegate' }), 'deepseek-v4-pro');
+  assert.equal(resolveDeepseekModel(balanced, { tool: 'review' }), 'deepseek-v4-pro');
+  assert.equal(resolveDeepseekModel(balanced, { tool: 'route' }), 'deepseek-flash');
+  assert.equal(resolveDeepseekModel(balanced, { tool: 'delegate', role: 'classifier' }), 'deepseek-flash');
+
+  assert.equal(resolveDeepseekModel(quality, { tool: 'delegate' }), 'deepseek-v4-pro');
+  assert.equal(resolveDeepseekModel(quality, { tool: 'route' }), 'deepseek-flash');
+
+  // Explicit override beats pinned & auto
+  assert.equal(resolveDeepseekModel(proPinned, { tool: 'delegate', explicitModel: 'deepseek-flash' }), 'deepseek-flash');
+  assert.equal(resolveDeepseekModel(proPinned, { tool: 'delegate' }), 'deepseek-v4-pro');
+
+  const flashPinned = sanitizeTuning({ deepseek_model: 'deepseek-flash' });
+  assert.equal(resolveDeepseekModel(flashPinned, { tool: 'review' }), 'deepseek-flash');
 });

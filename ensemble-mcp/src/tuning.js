@@ -4,6 +4,7 @@ import { ensembleHome } from './paths.js';
 import { isLockHeld } from './locks.js';
 
 export const DEFAULT_AGENT_IDS = ['claude', 'codex', 'local-agent', 'deepseek', 'local-chat'];
+export const DEEPSEEK_MODELS = Object.freeze(['auto', 'deepseek-v4-pro', 'deepseek-flash']);
 
 export const PRESETS = {
   savings: {
@@ -38,6 +39,7 @@ export const DEFAULT_TUNING = {
   preset: 'balanced',
   quality_bias: PRESETS.balanced.quality_bias,
   default_orchestrator: null,
+  deepseek_model: 'auto',
   agents: Object.fromEntries(DEFAULT_AGENT_IDS.map((id) => [id, { enabled: true, disabled_until: null, note: '' }])),
   profiles: structuredClone(PRESETS.balanced.profiles),
   escalation: {
@@ -91,6 +93,7 @@ export function sanitizeTuning(raw, { agentIds = DEFAULT_AGENT_IDS } = {}) {
     typeof src.default_orchestrator === 'string' && src.default_orchestrator.trim()
       ? src.default_orchestrator.trim()
       : null;
+  const deepseek_model = DEEPSEEK_MODELS.includes(src.deepseek_model) ? src.deepseek_model : 'auto';
 
   const allIds = new Set([...DEFAULT_AGENT_IDS, ...agentIds, ...Object.keys(src.agents ?? {})]);
   const agents = {};
@@ -142,6 +145,7 @@ export function sanitizeTuning(raw, { agentIds = DEFAULT_AGENT_IDS } = {}) {
     preset,
     quality_bias,
     default_orchestrator,
+    deepseek_model,
     agents,
     profiles,
     escalation,
@@ -226,6 +230,23 @@ export function findDemotedAgents(stats = [], escalation = DEFAULT_TUNING.escala
   return demoted;
 }
 
+export function resolveDeepseekModel(tuning, { tool, role, explicitModel } = {}) {
+  if (typeof explicitModel === 'string' && explicitModel.trim()) {
+    return explicitModel.trim();
+  }
+  const pref = DEEPSEEK_MODELS.includes(tuning?.deepseek_model) ? tuning.deepseek_model : 'auto';
+  if (pref === 'deepseek-v4-pro' || pref === 'deepseek-flash') {
+    return pref;
+  }
+  if (tool === 'route' || role === 'classifier') {
+    return 'deepseek-flash';
+  }
+  if (tool === 'review' || tool === 'council' || tool === 'consult') {
+    return 'deepseek-v4-pro';
+  }
+  return (tuning?.quality_bias ?? 50) >= 50 ? 'deepseek-v4-pro' : 'deepseek-flash';
+}
+
 export function renderGuidePolicy(tuning, { config, stats = [], nowMs = Date.now(), localBusy = false } = {}) {
   const t = sanitizeTuning(tuning, { agentIds: config ? Object.keys(config.agents) : DEFAULT_AGENT_IDS });
   const effOrch = t.default_orchestrator || config?.defaultOrchestrator || 'claude';
@@ -239,10 +260,16 @@ export function renderGuidePolicy(tuning, { config, stats = [], nowMs = Date.now
   }
   const demoted = findDemotedAgents(stats, t.escalation);
 
+  const dsLine =
+    t.deepseek_model === 'auto'
+      ? `- DeepSeek model: \`auto\` (\`deepseek-v4-pro\` for reviews/councils/consults and Balanced/Quality; currently \`${resolveDeepseekModel(t, { tool: 'delegate' })}\` for single \`delegate\`, \`deepseek-flash\` for \`route\` classifier)`
+      : `- DeepSeek model: \`${t.deepseek_model}\` (pinned; explicit \`model\` param still overrides)`;
+
   const lines = [
     '## Active Tuning Policy',
     '',
     `- Preset: \`${t.preset}\` (quality_bias: ${t.quality_bias}/100) | Effective default orchestrator: \`${effOrch}\``,
+    dsLine,
     `- Local slot (\`local-agent\` / \`local-chat\`): ${localBusy ? 'BUSY (prefer \`deepseek\` for advice/reviews)' : 'idle'}`,
     `- Unavailable agents (warn-only; skip automatically unless explicitly required):`,
     ...(unavailable.length ? unavailable : ['- none (all configured agents available)']),

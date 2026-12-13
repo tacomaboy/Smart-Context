@@ -9,7 +9,7 @@ import { chatRun, prepareFor as chatPrepare } from '../adapters/chat.js';
 import { codexRun, prepareFor as codexPrepare } from '../adapters/codex.js';
 import { claudeRun, prepareFor as claudePrepare } from '../adapters/claude.js';
 import { localClaudeRun, prepareFor as localClaudePrepare } from '../adapters/localClaude.js';
-import { agentAvailability, isLocalSlotBusy, loadTuning, renderGuidePolicy } from '../tuning.js';
+import { agentAvailability, isLocalSlotBusy, loadTuning, renderGuidePolicy, resolveDeepseekModel } from '../tuning.js';
 
 const ROOT = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
 const DEFAULT_WAIT_SECONDS = 45;
@@ -91,6 +91,10 @@ export function startAgentJob(params) {
 
   const tuning = loadTuning({ agentIds: Object.keys(config.agents) });
   const avail = agentAvailability(tuning, agent);
+  const resolvedModel =
+    agentDef.group === 'deepseek'
+      ? resolveDeepseekModel(tuning, { tool, role, explicitModel: model })
+      : model;
 
   // chat agents and local agents take no effort setting: drop it and say so in the result.
   const dropEffort = Boolean(effort) && (isChat || isLocal);
@@ -111,11 +115,11 @@ export function startAgentJob(params) {
   if (clientName) jobs.orchestrator = clientName;
 
   return jobs.submit({
-    tool, agent, mode, role, cwd: absCwd, task, model, parentJobId: params.parentJobId, skipCwdLock: params.skipCwdLock,
+    tool, agent, mode, role, cwd: absCwd, task, model: resolvedModel, parentJobId: params.parentJobId, skipCwdLock: params.skipCwdLock,
     prepare: adapter.prepareFor(agentDef),
     run: async (ctx) => {
       const r = await adapter.run(agentDef, {
-        task: taskText, files, cwd: absCwd, mode, model,
+        task: taskText, files, cwd: absCwd, mode, model: resolvedModel,
         effort: dropEffort ? undefined : effort, rolePrompt, depth,
       }, ctx);
       return note ? { ...r, note } : r;

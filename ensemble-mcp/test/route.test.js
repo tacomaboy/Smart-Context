@@ -133,4 +133,56 @@ test('route uses deepseek classifier fallback when enabled and local is busy or 
   assert.equal(calledWith, 'deepseek');
   assert.equal(res.classification.source, 'deepseek');
   assert.equal(res.recommended.tool, 'council');
+  assert.equal(res.recommended.deepseek_model, 'deepseek-v4-pro');
+});
+
+test('route surfaces resolved deepseek_model and keeps classifier on deepseek-flash', async () => {
+  const savings = applyPreset(DEFAULT_TUNING, 'savings');
+  savings.escalation.use_local_classifier = false;
+  const advRes = await recommendRoute(
+    { task: 'draft a quick paragraph', mode: 'readonly', profile: 'writing' },
+    { config: testConfig, tuning: savings, stats: [], localBusy: true },
+  );
+  assert.deepEqual(advRes.recommended.agents, ['deepseek']);
+  assert.equal(advRes.recommended.deepseek_model, 'deepseek-flash');
+
+  const balanced = applyPreset(DEFAULT_TUNING, 'balanced');
+  balanced.escalation.use_local_classifier = false;
+  const balRes = await recommendRoute(
+    { task: 'draft a cover letter paragraph', mode: 'readonly', profile: 'writing' },
+    { config: testConfig, tuning: balanced, stats: [], localBusy: true },
+  );
+  assert.deepEqual(balRes.recommended.agents, ['deepseek']);
+  assert.equal(balRes.recommended.deepseek_model, 'deepseek-v4-pro');
+
+  // Even if deepseek_model is pinned to Pro, the classifier fallback passes deepseek-flash to chatRun
+  const proPinned = sanitizeTuning({
+    preset: 'quality',
+    deepseek_model: 'deepseek-v4-pro',
+    escalation: { use_local_classifier: true, classifier_fallback: 'deepseek' },
+  });
+  let classifierModel = null;
+  await recommendRoute(
+    { task: 'check this diff' },
+    {
+      config: testConfig,
+      tuning: proPinned,
+      stats: [],
+      localBusy: true,
+      deepseekKey: 'sk-test',
+      chatRun: async (_def, opts) => {
+        classifierModel = opts.model;
+        return {
+          text: JSON.stringify({
+            task_kind: 'review',
+            complexity: 'high',
+            stakes: 'high',
+            needs_second_opinion: true,
+            reason: 'diff review',
+          }),
+        };
+      },
+    },
+  );
+  assert.equal(classifierModel, 'deepseek-flash');
 });

@@ -10,6 +10,7 @@ import {
   findDemotedAgents,
   isLocalSlotBusy,
   loadTuning,
+  resolveDeepseekModel,
 } from '../tuning.js';
 
 const PROVIDER_OF = {
@@ -97,7 +98,13 @@ async function classifyWithChatAgent(agentDef, task, timeoutMs, chatFn = chatRun
   ].join('\n');
   const res = await chatFn(
     agentDef,
-    { task: prompt, files: [], cwd: process.cwd(), rolePrompt: 'Return valid JSON only.' },
+    {
+      task: prompt,
+      files: [],
+      cwd: process.cwd(),
+      rolePrompt: 'Return valid JSON only.',
+      ...(agentDef.group === 'deepseek' ? { model: 'deepseek-flash' } : {}),
+    },
     { signal: AbortSignal.timeout(timeoutMs) },
   );
   const parsed = extractJsonObject(res?.text);
@@ -376,6 +383,11 @@ export async function recommendRoute(params, deps = {}) {
   }
   if (demoted.length) {
     reasons.push(`demoted low-acceptance: ${demoted.map((d) => `${d.agent} (${d.accepted_pct}%)`).join(', ')}`);
+  }
+  if (recommended?.agents?.includes('deepseek')) {
+    const dsModel = resolveDeepseekModel(tuning, { tool: recommended.tool });
+    recommended.deepseek_model = dsModel;
+    reasons.push(`deepseek -> ${dsModel}`);
   }
   if (!recommended) {
     reasons.push('no available agents satisfy constraints');

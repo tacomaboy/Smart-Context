@@ -94,6 +94,20 @@ export function EnsemblePresetPanel() {
           </select>
         </label>
 
+        <label className="tuning-field">
+          <span className="muted">DeepSeek model</span>
+          <select
+            className="model-select"
+            value={tuning.deepseek_model ?? "auto"}
+            disabled={saving}
+            onChange={(e) => saveTuning({ ...tuning, deepseek_model: e.target.value })}
+          >
+            <option value="auto">Auto (Pro for Balanced/Quality &amp; reviews, Flash for Savings)</option>
+            <option value="deepseek-v4-pro">Always Pro (deepseek-v4-pro)</option>
+            <option value="deepseek-flash">Always Flash (deepseek-flash)</option>
+          </select>
+        </label>
+
         <button
           type="button"
           className="panel-action-btn"
