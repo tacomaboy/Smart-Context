@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { readEvents } from '../log.js';
-import { chatRun, prepareFor as chatPrepare } from '../adapters/chat.js';
+import { chatRun, getDeployKey, prepareFor as chatPrepare } from '../adapters/chat.js';
 import { codexRun, prepareFor as codexPrepare } from '../adapters/codex.js';
 import { claudeRun, prepareFor as claudePrepare } from '../adapters/claude.js';
 import { localClaudeRun, prepareFor as localClaudePrepare } from '../adapters/localClaude.js';
@@ -95,6 +95,17 @@ export function startAgentJob(params) {
     agentDef.group === 'deepseek'
       ? resolveDeepseekModel(tuning, { tool, role, explicitModel: model })
       : model;
+  const deployDef = config.agents.deploy;
+  const offloadFlashToDeploy =
+    agentDef.group === 'deepseek' &&
+    resolvedModel === 'deepseek-flash' &&
+    deployDef &&
+    agentAvailability(tuning, 'deploy').available &&
+    Boolean(getDeployKey());
+  const runDef = offloadFlashToDeploy
+    ? { ...agentDef, baseUrls: deployDef.baseUrls, apiKeyEnv: deployDef.apiKeyEnv || 'DEPLOY_API_KEY' }
+    : agentDef;
+  const effectiveModel = offloadFlashToDeploy ? 'deepseek-ai/deepseek-v4.1-flash-1017' : resolvedModel;
 
   // chat agents and local agents take no effort setting: drop it and say so in the result.
   const dropEffort = Boolean(effort) && (isChat || isLocal);
@@ -115,11 +126,11 @@ export function startAgentJob(params) {
   if (clientName) jobs.orchestrator = clientName;
 
   return jobs.submit({
-    tool, agent, mode, role, cwd: absCwd, task, model: resolvedModel, parentJobId: params.parentJobId, skipCwdLock: params.skipCwdLock,
-    prepare: adapter.prepareFor(agentDef),
+    tool, agent, mode, role, cwd: absCwd, task, model: effectiveModel, parentJobId: params.parentJobId, skipCwdLock: params.skipCwdLock,
+    prepare: adapter.prepareFor(runDef),
     run: async (ctx) => {
-      const r = await adapter.run(agentDef, {
-        task: taskText, files, cwd: absCwd, mode, model: resolvedModel,
+      const r = await adapter.run(runDef, {
+        task: taskText, files, cwd: absCwd, mode, model: effectiveModel,
         effort: dropEffort ? undefined : effort, rolePrompt, depth,
       }, ctx);
       return note ? { ...r, note } : r;

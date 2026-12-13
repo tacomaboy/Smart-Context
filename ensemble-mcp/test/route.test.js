@@ -186,3 +186,43 @@ test('route surfaces resolved deepseek_model and keeps classifier on deepseek-fl
   );
   assert.equal(classifierModel, 'deepseek-flash');
 });
+
+test('route supports deploy classifier fallback and distinct provider selection', async () => {
+  const cfgWithDeploy = {
+    defaultOrchestrator: 'claude',
+    agents: {
+      ...testConfig.agents,
+      deploy: { id: 'deploy', kind: 'chat', adapter: 'chat', group: 'deploy', concurrency: 4, model: 'zai-org/glm-5.3-flash' },
+    },
+  };
+  const tuning = sanitizeTuning({
+    preset: 'balanced',
+    escalation: { use_local_classifier: true, classifier_fallback: 'deploy' },
+  });
+  let calledAgent = null;
+  const res = await recommendRoute(
+    { task: 'evaluate architecture options for queue' },
+    {
+      config: cfgWithDeploy,
+      tuning,
+      stats: [],
+      localBusy: true,
+      deployKey: 'dep-test',
+      classifyFn: async (agentDef) => {
+        calledAgent = agentDef.id;
+        return {
+          task_kind: 'decision',
+          complexity: 'high',
+          stakes: 'medium',
+          needs_second_opinion: true,
+          reason: 'design tradeoff',
+        };
+      },
+    },
+  );
+  assert.equal(calledAgent, 'deploy');
+  assert.equal(res.classification.source, 'deploy');
+  assert.equal(res.recommended.tool, 'council');
+  assert.ok(res.recommended.agents.includes('deploy'));
+  assert.ok(res.recommended.agents.includes('deepseek'));
+});

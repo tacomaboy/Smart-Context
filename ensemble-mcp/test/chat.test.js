@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { chatRun, getDeepseekKey, prepareFor } from '../src/adapters/chat.js';
+import { chatRun, getApiKey, getDeepseekKey, getDeployKey, prepareFor } from '../src/adapters/chat.js';
 import { ensureCoderServer } from '../src/adapters/coderServer.js';
 import { killTree } from '../src/proc.js';
 
@@ -175,6 +175,39 @@ test('abort during startup leaves the start script running', async () => {
     if (pid) await killTree(pid);
     server.close();
   }
+});
+
+test('deploy key lookup, missing key error, and OpenAI cached_tokens pricing work', async () => {
+  assert.equal(getApiKey('DEPLOY_API_KEY', { env: {}, registry: () => null }), null);
+  assert.equal(getDeployKey({ env: { DEPLOY_API_KEY: '  dep-env  ' }, registry: () => null }), 'dep-env');
+  assert.equal(getDeployKey({ env: {}, registry: (k) => (k === 'DEPLOY_API_KEY' ? 'dep-reg' : null) }), 'dep-reg');
+
+  const { server, port, requests } = await fakeChat({
+    prompt_tokens: 1_000_000,
+    completion_tokens: 1_000_000,
+    prompt_tokens_details: { cached_tokens: 600_000 },
+  });
+  try {
+    const def = {
+      id: 'deploy',
+      kind: 'chat',
+      adapter: 'chat',
+      group: 'deploy',
+      model: 'zai-org/glm-5.3-flash',
+      apiKeyEnv: 'DEPLOY_API_KEY',
+      baseUrls: [`http://127.0.0.1:${port}/v1`],
+    };
+    await assert.rejects(
+      chatRun(def, { task: 't', cwd: tmpDir() }, { keySources: { env: {}, registry: () => null } }),
+      /DEPLOY_API_KEY/,
+    );
+    assert.equal(requests.length, 0);
+
+    const r = await chatRun(def, { task: 't', cwd: tmpDir() }, { keySources: { env: { DEPLOY_API_KEY: 'dep-key' }, registry: () => null } });
+    assert.equal(r.billing, 'api');
+    assert.equal(requests[0].headers.authorization, 'Bearer dep-key');
+    assert.ok(Math.abs(r.costUsd - (0.6 * 0.01 + 0.4 * 0.05 + 0.17)) < 1e-9);
+  } finally { server.close(); }
 });
 
 test('prepareFor returns a function for local and null for deepseek', () => {

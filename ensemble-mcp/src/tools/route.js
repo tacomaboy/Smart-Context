@@ -2,7 +2,7 @@
 // windowed stats) + optional structured JSON classifier via local-chat (or deepseek fallback).
 import { z } from 'zod';
 import { readEvents } from '../log.js';
-import { chatRun, getDeepseekKey } from '../adapters/chat.js';
+import { chatRun, getDeepseekKey, getDeployKey } from '../adapters/chat.js';
 import { CODER_HEALTH_URL } from '../adapters/coderServer.js';
 import { computeStats, coreState, safe } from './core.js';
 import {
@@ -17,6 +17,7 @@ const PROVIDER_OF = {
   claude: 'anthropic',
   codex: 'openai',
   deepseek: 'deepseek',
+  deploy: 'zai',
   'local-agent': 'local',
   'local-chat': 'local',
 };
@@ -96,6 +97,10 @@ async function classifyWithChatAgent(agentDef, task, timeoutMs, chatFn = chatRun
     '',
     `Task: ${String(task).slice(0, 1500)}`,
   ].join('\n');
+  const modelOverride =
+    agentDef.group === 'deepseek'
+      ? (agentDef.model === 'deepseek-ai/deepseek-v4.1-flash-1017' ? agentDef.model : 'deepseek-flash')
+      : undefined;
   const res = await chatFn(
     agentDef,
     {
@@ -103,7 +108,7 @@ async function classifyWithChatAgent(agentDef, task, timeoutMs, chatFn = chatRun
       files: [],
       cwd: process.cwd(),
       rolePrompt: 'Return valid JSON only.',
-      ...(agentDef.group === 'deepseek' ? { model: 'deepseek-flash' } : {}),
+      ...(modelOverride ? { model: modelOverride } : {}),
     },
     { signal: AbortSignal.timeout(timeoutMs) },
   );
@@ -233,14 +238,43 @@ export async function recommendRoute(params, deps = {}) {
       }
     }
 
-    if (!modelClass && tuning.escalation.classifier_fallback === 'deepseek') {
-      const dsDef = config.agents.deepseek;
-      const hasKey = Boolean(deps.deepseekKey ?? getDeepseekKey());
-      if (dsDef && availableIds.has('deepseek') && hasKey) {
+    if (!modelClass && tuning.escalation.classifier_fallback === 'deploy') {
+      const deployDef = config.agents.deploy;
+      const hasDeployKey = Boolean(deps.deployKey ?? getDeployKey());
+      if (deployDef && availableIds.has('deploy') && hasDeployKey) {
         try {
           modelClass = await (deps.classifyFn
-            ? deps.classifyFn(dsDef, task, timeoutMs)
-            : classifyWithChatAgent(dsDef, task, timeoutMs, deps.chatRun));
+            ? deps.classifyFn(deployDef, task, timeoutMs)
+            : classifyWithChatAgent(deployDef, task, timeoutMs, deps.chatRun));
+          if (modelClass) source = 'deploy';
+        } catch {
+          modelClass = null;
+        }
+      }
+    }
+
+    if (!modelClass && tuning.escalation.classifier_fallback === 'deepseek') {
+      const dsDef = config.agents.deepseek;
+      const deployDef = config.agents.deploy;
+      const canOffload =
+        !deps.classifyFn &&
+        deployDef &&
+        availableIds.has('deploy') &&
+        Boolean(deps.deployKey ?? getDeployKey());
+      const effectiveDef = canOffload && dsDef
+        ? {
+            ...dsDef,
+            baseUrls: deployDef.baseUrls,
+            apiKeyEnv: deployDef.apiKeyEnv || 'DEPLOY_API_KEY',
+            model: 'deepseek-ai/deepseek-v4.1-flash-1017',
+          }
+        : dsDef;
+      const hasKey = canOffload || Boolean(deps.deepseekKey ?? getDeepseekKey());
+      if (effectiveDef && availableIds.has('deepseek') && hasKey) {
+        try {
+          modelClass = await (deps.classifyFn
+            ? deps.classifyFn(effectiveDef, task, timeoutMs)
+            : classifyWithChatAgent(effectiveDef, task, timeoutMs, deps.chatRun));
           if (modelClass) source = 'deepseek';
         } catch {
           modelClass = null;

@@ -4,7 +4,9 @@
     "_note": "check https://api-docs.deepseek.com/quick_start/pricing",
     "_units": "USD per 1M tokens at peak rates (upper bound); off-peak is half price",
     "deepseek-flash": { "in": 0.3, "in_cached": 0.006, "out": 1.2 },
-    "deepseek-v4-pro": { "in": 1.32, "in_cached": 0.044, "out": 3.96 }
+    "deepseek-v4-pro": { "in": 1.32, "in_cached": 0.044, "out": 3.96 },
+    "zai-org/glm-5.3-flash": { "in": 0.05, "in_cached": 0.01, "out": 0.17 },
+    "deepseek-ai/deepseek-v4.1-flash-1017": { "in": 0.1, "in_cached": 0.003, "out": 0.35 }
   },
   "timeouts": {
     "run_local_ms": 1800000,

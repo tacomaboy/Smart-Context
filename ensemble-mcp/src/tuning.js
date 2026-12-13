@@ -3,32 +3,32 @@ import path from 'node:path';
 import { ensembleHome } from './paths.js';
 import { isLockHeld } from './locks.js';
 
-export const DEFAULT_AGENT_IDS = ['claude', 'codex', 'local-agent', 'deepseek', 'local-chat'];
+export const DEFAULT_AGENT_IDS = ['claude', 'codex', 'local-agent', 'deepseek', 'deploy', 'local-chat'];
 export const DEEPSEEK_MODELS = Object.freeze(['auto', 'deepseek-v4-pro', 'deepseek-flash']);
 
 export const PRESETS = {
   savings: {
     quality_bias: 15,
     profiles: {
-      coding: { edit_order: ['local-agent', 'codex', 'claude'], review_agents: ['deepseek', 'local-chat'], review_min_providers: 2 },
-      review: { consult_agents: ['deepseek', 'local-chat', 'codex'], council_rounds: 2, min_providers: 2 },
-      writing: { advisory_order: ['deepseek', 'local-chat', 'claude'], review_agents: ['deepseek', 'local-chat'], review_min_providers: 2 },
+      coding: { edit_order: ['local-agent', 'codex', 'claude'], review_agents: ['deploy', 'deepseek', 'local-chat'], review_min_providers: 2 },
+      review: { consult_agents: ['deploy', 'deepseek', 'local-chat', 'codex'], council_rounds: 2, min_providers: 2 },
+      writing: { advisory_order: ['deploy', 'deepseek', 'local-chat', 'claude'], review_agents: ['deploy', 'deepseek', 'local-chat'], review_min_providers: 2 },
     },
   },
   balanced: {
     quality_bias: 50,
     profiles: {
-      coding: { edit_order: ['local-agent', 'codex', 'claude'], review_agents: ['deepseek', 'codex'], review_min_providers: 2 },
-      review: { consult_agents: ['deepseek', 'codex', 'claude'], council_rounds: 2, min_providers: 2 },
-      writing: { advisory_order: ['deepseek', 'local-chat', 'claude'], review_agents: ['deepseek', 'claude'], review_min_providers: 2 },
+      coding: { edit_order: ['local-agent', 'codex', 'claude'], review_agents: ['deepseek', 'deploy', 'codex'], review_min_providers: 2 },
+      review: { consult_agents: ['deepseek', 'deploy', 'codex', 'claude'], council_rounds: 2, min_providers: 2 },
+      writing: { advisory_order: ['deepseek', 'deploy', 'local-chat', 'claude'], review_agents: ['deepseek', 'deploy', 'claude'], review_min_providers: 2 },
     },
   },
   quality: {
     quality_bias: 85,
     profiles: {
-      coding: { edit_order: ['codex', 'claude', 'local-agent'], review_agents: ['codex', 'claude', 'deepseek'], review_min_providers: 3 },
-      review: { consult_agents: ['claude', 'codex', 'deepseek'], council_rounds: 2, min_providers: 3 },
-      writing: { advisory_order: ['claude', 'deepseek', 'codex'], review_agents: ['claude', 'codex', 'deepseek'], review_min_providers: 3 },
+      coding: { edit_order: ['codex', 'claude', 'local-agent'], review_agents: ['codex', 'claude', 'deepseek', 'deploy'], review_min_providers: 3 },
+      review: { consult_agents: ['claude', 'codex', 'deepseek', 'deploy'], council_rounds: 2, min_providers: 3 },
+      writing: { advisory_order: ['claude', 'deepseek', 'deploy', 'codex'], review_agents: ['claude', 'codex', 'deepseek', 'deploy'], review_min_providers: 3 },
     },
   },
 };
@@ -135,7 +135,7 @@ export function sanitizeTuning(raw, { agentIds = DEFAULT_AGENT_IDS } = {}) {
     min_samples: clampInt(eSrc.min_samples, 1, 100, dEsc.min_samples),
     stats_window_days: clampInt(eSrc.stats_window_days, 1, 365, dEsc.stats_window_days),
     use_local_classifier: typeof eSrc.use_local_classifier === 'boolean' ? eSrc.use_local_classifier : dEsc.use_local_classifier,
-    classifier_fallback: eSrc.classifier_fallback === 'deepseek' ? 'deepseek' : 'deterministic',
+    classifier_fallback: ['deploy', 'deepseek'].includes(eSrc.classifier_fallback) ? eSrc.classifier_fallback : 'deterministic',
     classifier_timeout_ms: clampInt(eSrc.classifier_timeout_ms, 500, 60000, dEsc.classifier_timeout_ms),
   };
 
@@ -260,10 +260,11 @@ export function renderGuidePolicy(tuning, { config, stats = [], nowMs = Date.now
   }
   const demoted = findDemotedAgents(stats, t.escalation);
 
+  const deployAvail = config?.agents?.deploy ? agentAvailability(t, 'deploy', nowMs).available : Boolean(t.agents?.deploy?.enabled);
   const dsLine =
     t.deepseek_model === 'auto'
-      ? `- DeepSeek model: \`auto\` (\`deepseek-v4-pro\` for reviews/councils/consults and Balanced/Quality; currently \`${resolveDeepseekModel(t, { tool: 'delegate' })}\` for single \`delegate\`, \`deepseek-flash\` for \`route\` classifier)`
-      : `- DeepSeek model: \`${t.deepseek_model}\` (pinned; explicit \`model\` param still overrides)`;
+      ? `- DeepSeek model: \`auto\` (\`deepseek-v4-pro\` for reviews/councils/consults and Balanced/Quality; currently \`${resolveDeepseekModel(t, { tool: 'delegate' })}\` for single \`delegate\`, \`deepseek-flash\` for \`route\` classifier${deployAvail ? '; `deepseek-flash` offloads to `deploy` credit' : ''})`
+      : `- DeepSeek model: \`${t.deepseek_model}\` (pinned; explicit \`model\` param still overrides${t.deepseek_model === 'deepseek-flash' && deployAvail ? '; offloads to `deploy` credit' : ''})`;
 
   const lines = [
     '## Active Tuning Policy',

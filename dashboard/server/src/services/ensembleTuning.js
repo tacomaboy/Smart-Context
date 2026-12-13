@@ -14,6 +14,7 @@ const FALLBACK_AGENTS = [
   { id: "codex", kind: "agent", adapter: "codex", group: "codex", concurrency: 2, hostsMcp: true },
   { id: "local-agent", kind: "agent", adapter: "claude-local", group: "local", concurrency: 1, model: "qwen3-coder-next:latest", hostsMcp: false },
   { id: "deepseek", kind: "chat", adapter: "chat", group: "deepseek", concurrency: 4, model: "deepseek-flash", hostsMcp: false },
+  { id: "deploy", kind: "chat", adapter: "chat", group: "deploy", concurrency: 4, model: "zai-org/glm-5.3-flash", apiKeyEnv: "DEPLOY_API_KEY", hostsMcp: false },
   { id: "local-chat", kind: "chat", adapter: "chat", group: "local", concurrency: 1, model: "qwen3-coder-next:latest", hostsMcp: false },
 ];
 
@@ -23,25 +24,25 @@ export const PRESETS = {
   savings: {
     quality_bias: 15,
     profiles: {
-      coding: { edit_order: ["local-agent", "codex", "claude"], review_agents: ["deepseek", "local-chat"], review_min_providers: 2 },
-      review: { consult_agents: ["deepseek", "local-chat", "codex"], council_rounds: 2, min_providers: 2 },
-      writing: { advisory_order: ["deepseek", "local-chat", "claude"], review_agents: ["deepseek", "local-chat"], review_min_providers: 2 },
+      coding: { edit_order: ["local-agent", "codex", "claude"], review_agents: ["deploy", "deepseek", "local-chat"], review_min_providers: 2 },
+      review: { consult_agents: ["deploy", "deepseek", "local-chat", "codex"], council_rounds: 2, min_providers: 2 },
+      writing: { advisory_order: ["deploy", "deepseek", "local-chat", "claude"], review_agents: ["deploy", "deepseek", "local-chat"], review_min_providers: 2 },
     },
   },
   balanced: {
     quality_bias: 50,
     profiles: {
-      coding: { edit_order: ["local-agent", "codex", "claude"], review_agents: ["deepseek", "codex"], review_min_providers: 2 },
-      review: { consult_agents: ["deepseek", "codex", "claude"], council_rounds: 2, min_providers: 2 },
-      writing: { advisory_order: ["deepseek", "local-chat", "claude"], review_agents: ["deepseek", "claude"], review_min_providers: 2 },
+      coding: { edit_order: ["local-agent", "codex", "claude"], review_agents: ["deepseek", "deploy", "codex"], review_min_providers: 2 },
+      review: { consult_agents: ["deepseek", "deploy", "codex", "claude"], council_rounds: 2, min_providers: 2 },
+      writing: { advisory_order: ["deepseek", "deploy", "local-chat", "claude"], review_agents: ["deepseek", "deploy", "claude"], review_min_providers: 2 },
     },
   },
   quality: {
     quality_bias: 85,
     profiles: {
-      coding: { edit_order: ["codex", "claude", "local-agent"], review_agents: ["codex", "claude", "deepseek"], review_min_providers: 3 },
-      review: { consult_agents: ["claude", "codex", "deepseek"], council_rounds: 2, min_providers: 3 },
-      writing: { advisory_order: ["claude", "deepseek", "codex"], review_agents: ["claude", "codex", "deepseek"], review_min_providers: 3 },
+      coding: { edit_order: ["codex", "claude", "local-agent"], review_agents: ["codex", "claude", "deepseek", "deploy"], review_min_providers: 3 },
+      review: { consult_agents: ["claude", "codex", "deepseek", "deploy"], council_rounds: 2, min_providers: 3 },
+      writing: { advisory_order: ["claude", "deepseek", "deploy", "codex"], review_agents: ["claude", "codex", "deepseek", "deploy"], review_min_providers: 3 },
     },
   },
 };
@@ -161,7 +162,7 @@ export function sanitizeTuning(raw, agentIds = FALLBACK_AGENTS.map((a) => a.id))
     min_samples: clampInt(eSrc.min_samples, 1, 100, 5),
     stats_window_days: clampInt(eSrc.stats_window_days, 1, 365, 14),
     use_local_classifier: typeof eSrc.use_local_classifier === "boolean" ? eSrc.use_local_classifier : true,
-    classifier_fallback: eSrc.classifier_fallback === "deepseek" ? "deepseek" : "deterministic",
+    classifier_fallback: ["deploy", "deepseek"].includes(eSrc.classifier_fallback) ? eSrc.classifier_fallback : "deterministic",
     classifier_timeout_ms: clampInt(eSrc.classifier_timeout_ms, 500, 60000, 8000),
   };
 
@@ -346,10 +347,11 @@ function resolveDeepseekModel(tuning, { tool, role } = {}) {
 
 function renderGuidePreview(tuning, { localBusy, stats, defaultOrchestrator }) {
   const effOrch = tuning.default_orchestrator || defaultOrchestrator;
+  const deployAvail = agentAvail(tuning, "deploy").available;
   const dsLine =
     tuning.deepseek_model === "auto"
-      ? `- DeepSeek model: \`auto\` (\`deepseek-v4-pro\` for reviews/councils/consults and Balanced/Quality; currently \`${resolveDeepseekModel(tuning, { tool: "delegate" })}\` for single \`delegate\`, \`deepseek-flash\` for \`route\` classifier)`
-      : `- DeepSeek model: \`${tuning.deepseek_model}\` (pinned; explicit \`model\` param still overrides)`;
+      ? `- DeepSeek model: \`auto\` (\`deepseek-v4-pro\` for reviews/councils/consults and Balanced/Quality; currently \`${resolveDeepseekModel(tuning, { tool: "delegate" })}\` for single \`delegate\`, \`deepseek-flash\` for \`route\` classifier${deployAvail ? "; `deepseek-flash` offloads to `deploy` credit" : ""})`
+      : `- DeepSeek model: \`${tuning.deepseek_model}\` (pinned; explicit \`model\` param still overrides${tuning.deepseek_model === "deepseek-flash" && deployAvail ? "; offloads to `deploy` credit" : ""})`;
   const unavailable = [];
   for (const id of Object.keys(tuning.agents)) {
     const av = agentAvail(tuning, id);

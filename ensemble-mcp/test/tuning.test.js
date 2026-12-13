@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_AGENT_IDS,
   DEFAULT_TUNING,
   agentAvailability,
   applyPreset,
@@ -143,4 +144,10 @@ test('deepseek_model validates, persists across presets, and resolves cleanly', 
 
   const flashPinned = sanitizeTuning({ deepseek_model: 'deepseek-flash' });
   assert.equal(resolveDeepseekModel(flashPinned, { tool: 'review' }), 'deepseek-flash');
+
+  assert.ok(DEFAULT_AGENT_IDS.includes('deploy'));
+  assert.equal(sanitizeTuning({ escalation: { classifier_fallback: 'deploy' } }).escalation.classifier_fallback, 'deploy');
+  assert.ok(applyPreset(DEFAULT_TUNING, 'savings').profiles.review.consult_agents.includes('deploy'));
+  assert.ok(applyPreset(DEFAULT_TUNING, 'balanced').profiles.review.consult_agents.includes('deploy'));
+  assert.ok(applyPreset(DEFAULT_TUNING, 'quality').profiles.review.consult_agents.includes('deploy'));
 });

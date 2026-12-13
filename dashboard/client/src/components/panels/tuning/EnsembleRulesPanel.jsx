@@ -220,6 +220,7 @@ export function EnsembleRulesPanel() {
               onChange={(e) => saveEscPatch({ classifier_fallback: e.target.value })}
             >
               <option value="deterministic">Deterministic (default, free)</option>
+              <option value="deploy">Deploy GLM-5.3-Flash (~$0.00003/call, credit)</option>
               <option value="deepseek">DeepSeek (~$0.0001/call)</option>
             </select>
           </label>

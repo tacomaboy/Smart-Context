@@ -6,12 +6,12 @@ import { ensureCoderServer } from './coderServer.js';
 
 export { ensureCoderServer };
 
-function readRegistryKey() {
+function readRegistryKey(envName) {
   try {
-    const out = execFileSync('reg', ['query', 'HKCU\\Environment', '/v', 'DEEPSEEK_API_KEY'], {
+    const out = execFileSync('reg', ['query', 'HKCU\\Environment', '/v', envName], {
       encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const m = out.match(/DEEPSEEK_API_KEY\s+REG_\w+\s+(.+)/);
+    const m = out.match(new RegExp(`${envName}\\s+REG_\\w+\\s+(.+)`));
     return m ? m[1].trim() : null;
   } catch {
     return null;
@@ -19,10 +19,19 @@ function readRegistryKey() {
 }
 
 /** Env var first, then the Windows user registry. Sources are injectable for tests. */
-export function getDeepseekKey({ env = process.env, registry = readRegistryKey } = {}) {
-  const fromEnv = env.DEEPSEEK_API_KEY;
+export function getApiKey(envName, { env = process.env, registry = readRegistryKey } = {}) {
+  const fromEnv = env[envName];
   if (fromEnv && fromEnv.trim() !== '') return fromEnv.trim();
-  return registry() || null;
+  const fromReg = registry(envName);
+  return typeof fromReg === 'string' && fromReg.trim() !== '' ? fromReg.trim() : null;
+}
+
+export function getDeepseekKey(sources = {}) {
+  return getApiKey('DEEPSEEK_API_KEY', sources);
+}
+
+export function getDeployKey(sources = {}) {
+  return getApiKey('DEPLOY_API_KEY', sources);
 }
 
 /** Returns the prepare hook for the dispatcher: starts the local server for group 'local'. */
@@ -36,9 +45,10 @@ function computeCost(prices, model, usage) {
   if (!p || !usage) return 0;
   const prompt = usage.prompt_tokens ?? 0;
   const out = usage.completion_tokens ?? 0;
+  const cachedHit = usage.prompt_cache_hit_tokens ?? usage.prompt_tokens_details?.cached_tokens;
   let inCost;
-  if (usage.prompt_cache_hit_tokens != null && p.in_cached != null) {
-    const hit = usage.prompt_cache_hit_tokens;
+  if (cachedHit != null && p.in_cached != null) {
+    const hit = Math.min(prompt, Math.max(0, Number(cachedHit) || 0));
     const miss = usage.prompt_cache_miss_tokens ?? Math.max(prompt - hit, 0);
     inCost = hit * p.in_cached + miss * p.in;
   } else {
@@ -62,10 +72,11 @@ export async function chatRun(agentDef, { task, files = [], cwd, rolePrompt, mod
   }
 
   const isLocal = agentDef.group === 'local';
+  const keyEnv = agentDef.apiKeyEnv || (isLocal ? null : 'DEEPSEEK_API_KEY');
   let key = null;
-  if (!isLocal) {
-    key = getDeepseekKey(ctx.keySources);
-    if (!key) throw new Error('DEEPSEEK_API_KEY is not set (checked the environment and HKCU\\Environment)');
+  if (keyEnv) {
+    key = getApiKey(keyEnv, ctx.keySources);
+    if (!key) throw new Error(`${keyEnv} is not set (checked the environment and HKCU\\Environment)`);
   }
 
   const blocks = sendable.map(({ name, abs }) => `File: ${name}\n\`\`\`\n${fs.readFileSync(abs, 'utf8')}\n\`\`\``);
@@ -97,7 +108,12 @@ export async function chatRun(agentDef, { task, files = [], cwd, rolePrompt, mod
   const text = await res.text();
   if (!res.ok) throw new Error(`${agentDef.id} request failed with HTTP ${res.status}: ${text.slice(0, 500)}`);
   const data = JSON.parse(text);
-  const content = data?.choices?.[0]?.message?.content;
+  const msg = data?.choices?.[0]?.message;
+  const rawContent = msg?.content;
+  const content =
+    typeof rawContent === 'string' && rawContent.trim() === '' && typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim() !== ''
+      ? msg.reasoning_content
+      : rawContent;
   if (typeof content !== 'string') throw new Error(`${agentDef.id} response had no message content`);
 
   const usage = data.usage;
