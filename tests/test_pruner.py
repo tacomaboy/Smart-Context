@@ -566,3 +566,23 @@ def test_an_unrecognised_injected_block_cannot_fill_the_window():
     task = _recent_task_text(payload)
 
     assert "Fix the flaky login test." in task
+
+
+async def test_skips_trim_when_elision_footer_would_grow_block(settings, store):
+    """Keeping almost all chunks + adding the elision footer must not lengthen the text."""
+    text = ("line of output with modest length\n" * 16) + ("last line\n" * 2)
+    # Force two chunks so the local model runs, and keep chunk 0 (most of the text)
+    # while dropping only the tiny trailing chunk 1 (< footer size).
+    settings.min_block_chars = 100
+    settings.chunk_chars = len(text) - 25
+    local = FakeLocal(decision=[0])
+    pruner = Pruner(settings, store, local)
+
+    payload = payload_with_tool_result(text)
+    first = await pruner.prune(payload, "sess-grow")
+    assert not first.modified
+    assert first.blocks_filtered == 0
+
+    second = await pruner.prune(payload, "sess-grow")
+    assert not second.modified
+    assert local.calls == 1  # memoised as keep-all despite skipping the grow trim

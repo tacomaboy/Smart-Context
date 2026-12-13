@@ -343,6 +343,95 @@ def test_session_key_differs_across_conversations():
     assert session_key_for(a) != session_key_for(b)
 
 
+def test_session_key_prefers_metadata_user_id_json_over_billing_header():
+    base = {
+        "metadata": {
+            "user_id": '{"device_id":"dev1","account_uuid":"acct1","session_id":"sess-uuid-1"}'
+        },
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.330; cch=aaaa1;"},
+            {"type": "text", "text": "System prompt", "cache_control": {"type": "ephemeral"}},
+        ],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+    }
+    next_turn = {
+        "metadata": {
+            "user_id": '{"device_id":"dev1","account_uuid":"acct1","session_id":"sess-uuid-1"}'
+        },
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.330; cch=bbbb2;"},
+            {"type": "text", "text": "System prompt"},
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+        ],
+    }
+    other_session = {
+        "metadata": {
+            "user_id": '{"device_id":"dev1","account_uuid":"acct1","session_id":"sess-uuid-2"}'
+        },
+        "system": base["system"],
+        "messages": base["messages"],
+    }
+
+    assert session_key_for(base) == session_key_for(next_turn)
+    assert session_key_for(base) != session_key_for(other_session)
+
+
+def test_session_key_supports_legacy_user_id_session_format():
+    a = {
+        "metadata": {"user_id": "user_abc_account_def_session_xyz-123"},
+        "system": "s1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    b = {
+        "metadata": {"user_id": "user_abc_account_def_session_xyz-123"},
+        "system": "s2",
+        "messages": [{"role": "user", "content": "other"}],
+    }
+    c = {
+        "metadata": {"user_id": "user_abc_account_def_session_other-456"},
+        "system": "s1",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    assert session_key_for(a) == session_key_for(b)
+    assert session_key_for(a) != session_key_for(c)
+
+
+def test_session_key_fallback_ignores_billing_header_and_cache_control():
+    a = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=1111;"},
+            {"type": "text", "text": "System prompt", "cache_control": {"type": "ephemeral"}},
+        ],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "first question"}]}
+        ],
+    }
+    b = {
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=2222;"},
+            {"type": "text", "text": "System prompt"},
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "first question", "cache_control": {"type": "ephemeral"}}
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+        ],
+    }
+
+    assert session_key_for(a) == session_key_for(b)
+
+
 def test_opening_a_pre_latency_column_db_migrates_in_place(tmp_path):
     """A store created before latency_local_ms existed must not crash on open,
     and logging a request afterwards should pick up the new column."""

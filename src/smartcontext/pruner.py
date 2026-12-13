@@ -404,6 +404,12 @@ class Pruner:
                 # Nothing to gain; still memoise so we do not re-ask next turn.
                 self.store.put_decision(digest, list(range(len(chunks))), [])
                 return None
+            preview = _render_text(chunks, keep, ["sc_000000000000"] * len(dropped))
+            if len(preview) >= len(text):
+                # Keeping almost every chunk plus the elision footer would grow
+                # the block rather than shrink it; keep all and memoise.
+                self.store.put_decision(digest, list(range(len(chunks))), [])
+                return None
             handles = [
                 self.store.put_chunk(
                     chunks[i],
@@ -470,6 +476,7 @@ class Pruner:
         task: str | None = None
         sources: dict[str, str] = {}
         replacements: dict[int, dict[str, Any]] = {}
+        had_tail_targets = False
         for index, item in enumerate(items):
             text = responses_output_text(item)
             if text is None or len(text) < self.settings.min_block_chars:
@@ -477,6 +484,7 @@ class Pruner:
             if item.get("call_id") in recall_ids:
                 continue
             if index >= tail_start:
+                had_tail_targets = True
                 if task is None:
                     task = _responses_task_text(payload)
                     sources = _responses_call_sources(items)
@@ -511,7 +519,7 @@ class Pruner:
                 result.blocks_replayed += 1
 
         if not replacements:
-            result.note = "no oversized tool outputs" if tail_start == len(items) else "kept everything"
+            result.note = "kept everything" if had_tail_targets else "no oversized tool outputs"
             return result
 
         new_items = list(items)
@@ -560,6 +568,7 @@ class Pruner:
         task: str | None = None
         sources: dict[str, str] = {}
         replacements: dict[int, dict[str, Any]] = {}
+        had_tail_targets = False
 
         for index, msg in enumerate(messages):
             if not isinstance(msg, dict) or msg.get("role") != "tool":
@@ -572,6 +581,7 @@ class Pruner:
                 continue
 
             if index >= tail_start:
+                had_tail_targets = True
                 if task is None:
                     task = _chat_task_text(messages)
                     sources = _chat_call_sources(messages)
@@ -616,7 +626,7 @@ class Pruner:
                 result.blocks_replayed += 1
 
         if not replacements:
-            result.note = "no oversized tool messages" if tail_start == len(messages) else "kept everything"
+            result.note = "kept everything" if had_tail_targets else "no oversized tool messages"
             return result
 
         new_messages = list(messages)
@@ -809,7 +819,11 @@ def _tool_use_sources(messages: list[Any]) -> dict[str, str]:
         if not isinstance(content, list):
             continue
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+            if (
+                isinstance(block, dict)
+                and block.get("type") in {"tool_use", "server_tool_use", "mcp_tool_use"}
+                and isinstance(block.get("id"), str)
+            ):
                 sources[block["id"]] = _describe_call(block.get("name"), block.get("input"))
     return sources
 

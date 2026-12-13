@@ -24,8 +24,10 @@
 param(
     [int]$Port = 4711,
     [int]$DashboardPort = 4700,
+    [int]$OllamaPort = 11434,
     [int]$IntervalSeconds = 30,
-    [switch]$NoDashboard
+    [switch]$NoDashboard,
+    [switch]$NoOllama
 )
 
 $created = $false
@@ -42,6 +44,10 @@ $dashClientDist = Join-Path $root 'dashboard\client\dist'
 $dashLauncher = Join-Path $root 'dashboard\start-hidden.vbs'
 if (-not $NoDashboard -and (Test-Path $dashServerModules) -and (Test-Path $dashClientDist) -and (Test-Path $dashLauncher)) {
     $services += @{ Name = 'LLM Usage Dash'; Port = $DashboardPort; Launcher = $dashLauncher; MissesBeforeRestart = 2; Misses = 0 }
+}
+$ollamaLauncher = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama-serve-hidden.vbs'
+if (-not $NoOllama -and (Test-Path $ollamaLauncher)) {
+    $services += @{ Name = 'Ollama'; Port = $OllamaPort; Launcher = $ollamaLauncher; MissesBeforeRestart = 2; Misses = 0 }
 }
 $log = Join-Path $env:USERPROFILE '.smartcontext\watchdog.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null

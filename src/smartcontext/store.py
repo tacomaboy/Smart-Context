@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -501,18 +502,94 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-def session_key_for(payload: dict[str, Any]) -> str:
-    """Stable-ish identifier for a conversation.
+_SESSION_ID_RE = re.compile(r"(?:^|_)session_([A-Za-z0-9_-]+)")
 
-    Hashes the *first* user message plus the system prompt: both are fixed for
-    the life of a conversation, so every turn maps to the same key.
+
+def _extract_metadata_session_id(payload: dict[str, Any]) -> str | None:
+    """Pull a stable session id from Anthropic request metadata when present."""
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    direct = metadata.get("session_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    user_id = metadata.get("user_id")
+    if isinstance(user_id, str) and user_id.strip():
+        trimmed = user_id.strip()
+        if trimmed.startswith("{"):
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                sid = parsed.get("session_id")
+                if isinstance(sid, str) and sid.strip():
+                    return sid.strip()
+        match = _SESSION_ID_RE.search(trimmed)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _is_billing_header(text: str) -> bool:
+    return text.lstrip().startswith("x-anthropic-billing-header:")
+
+
+def _strip_volatile_system(system: Any) -> Any:
+    """Drop per-request billing headers and cache breakpoints from `system`."""
+    if isinstance(system, list):
+        cleaned = []
+        for item in system:
+            if isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str) and _is_billing_header(text):
+                    continue
+                if "cache_control" in item:
+                    item = {k: v for k, v in item.items() if k != "cache_control"}
+            elif isinstance(item, str) and _is_billing_header(item):
+                continue
+            cleaned.append(item)
+        return cleaned
+    if isinstance(system, str):
+        lines = system.splitlines(keepends=True)
+        while lines and _is_billing_header(lines[0]):
+            lines.pop(0)
+        return "".join(lines)
+    return system
+
+
+def _strip_cache_control(content: Any) -> Any:
+    """Drop ephemeral cache_control markers that clients move across turns."""
+    if not isinstance(content, list):
+        return content
+    return [
+        {k: v for k, v in block.items() if k != "cache_control"}
+        if isinstance(block, dict) and "cache_control" in block
+        else block
+        for block in content
+    ]
+
+
+def session_key_for(payload: dict[str, Any]) -> str:
+    """Stable identifier for a conversation.
+
+    Uses Anthropic ``metadata`` session IDs when present; otherwise hashes the
+    first user message plus the system prompt with per-turn billing headers and
+    ``cache_control`` markers stripped.
     """
+    session_id = _extract_metadata_session_id(payload)
+    if session_id:
+        return hashlib.sha256(
+            f"anthropic-session:{session_id}".encode("utf-8", "replace")
+        ).hexdigest()[:16]
+
     system = payload.get("system")
-    system_text = json.dumps(system, sort_keys=True) if system is not None else ""
+    cleaned_system = _strip_volatile_system(system) if system is not None else None
+    system_text = json.dumps(cleaned_system, sort_keys=True) if cleaned_system is not None else ""
     first_user = ""
     for message in payload.get("messages") or []:
-        if message.get("role") == "user":
-            first_user = json.dumps(message.get("content"), sort_keys=True)
+        if isinstance(message, dict) and message.get("role") == "user":
+            first_user = json.dumps(_strip_cache_control(message.get("content")), sort_keys=True)
             break
     digest = hashlib.sha256((system_text + " " + first_user).encode("utf-8", "replace"))
     return digest.hexdigest()[:16]

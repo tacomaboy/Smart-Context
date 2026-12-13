@@ -180,3 +180,14 @@ def test_codex_task_text_skips_environment_and_agents_messages():
     task = _responses_task_text(payload)
 
     assert task == "Fix the failing build."
+
+
+async def test_small_trailing_output_reports_no_oversized_tool_outputs(settings, store):
+    payload = responses_payload()
+    payload["input"][2]["output"] = "short output"
+    local = FakeLocal()
+    result = await Pruner(settings, store, local).prune_responses(payload, "sess-small")
+
+    assert not result.modified
+    assert local.calls == 0
+    assert result.note == "no oversized tool outputs"
