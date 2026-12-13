@@ -1,12 +1,33 @@
 import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid } from "recharts";
 import { useLiveSeries } from "../../../hooks/useLiveSeries";
+import { formatModelLabel } from "../../../lib/modelTiers";
 import { ChartBox } from "../../shared/ChartBox";
+
+function OllamaReqTooltip({ active, payload }) {
+  if (!active || !payload?.length) return null;
+  const row = payload[0]?.payload;
+  if (!row) return null;
+  return (
+    <div className="sc-tooltip">
+      <div className="sc-tooltip-title">{row.model}</div>
+      <div className="sc-tooltip-row">
+        <span>Time:</span>
+        <span>{row.time}</span>
+      </div>
+      <div className="sc-tooltip-row">
+        <span>Throughput:</span>
+        <span>{row.tokensPerSecond} tok/s</span>
+      </div>
+    </div>
+  );
+}
 
 export function OllamaRequestsPanel() {
   const requests = useLiveSeries("/dashboard-api/ollama-requests", "ollama-request", 500);
 
   const chartData = requests.map((r) => ({
     time: new Date(r.ts).toLocaleTimeString(),
+    model: formatModelLabel(r.model, "unknown"),
     tokensPerSecond: r.tokensPerSecond ? Math.round(r.tokensPerSecond * 10) / 10 : 0,
   }));
 
@@ -25,7 +46,7 @@ export function OllamaRequestsPanel() {
             <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
             <XAxis dataKey="time" hide />
             <YAxis width={40} />
-            <Tooltip />
+            <Tooltip content={<OllamaReqTooltip />} />
             <Line type="monotone" dataKey="tokensPerSecond" stroke="var(--accent)" dot={false} isAnimationActive={false} />
           </LineChart>
         </ChartBox>
@@ -45,7 +66,7 @@ export function OllamaRequestsPanel() {
             {recent.map((r, i) => (
               <tr key={i}>
                 <td>{new Date(r.ts).toLocaleTimeString()}</td>
-                <td>{r.model}</td>
+                <td>{formatModelLabel(r.model, "unknown")}</td>
                 <td>{r.tokensPerSecond ? r.tokensPerSecond.toFixed(1) : "-"}</td>
                 <td>{r.evalCount ?? "-"}</td>
                 <td>{r.promptEvalCount ?? "-"}</td>

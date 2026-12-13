@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, CartesianGrid } from "recharts";
 import { useLiveSeries } from "../../../hooks/useLiveSeries";
 import { formatCount } from "../../../lib/format";
+import { formatModelLabel } from "../../../lib/modelTiers";
 import { contextMetrics, providerForRecord } from "../../../lib/smartContext";
 import { ChartBox } from "../../shared/ChartBox";
 
@@ -109,6 +110,7 @@ export function SmartContextModelsPanel() {
           metric === METRICS.avg ? avgTrimmed : metric === METRICS.peak ? e.peakTrimmed : e.totalTrimmed;
         return {
           ...e,
+          label: formatModelLabel(e.model, e.model),
           avgSent,
           avgTrimmed,
           pctSaved,
@@ -147,7 +149,7 @@ export function SmartContextModelsPanel() {
             <BarChart data={rows} layout="vertical" margin={{ left: 8, right: 16 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
               <XAxis type="number" tickFormatter={formatCount} />
-              <YAxis type="category" dataKey="model" width={145} tick={{ fontSize: 12 }} />
+              <YAxis type="category" dataKey="label" width={145} tick={{ fontSize: 12 }} />
               <Tooltip content={<ModelContextTooltip />} />
               <Legend />
               <Bar dataKey="sent" stackId="ctx" fill="var(--accent)" name="Sent context" isAnimationActive={false} />

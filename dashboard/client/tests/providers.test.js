@@ -7,7 +7,7 @@ import {
   PROVIDERS,
   savedCostWeight,
 } from "../src/lib/providers.js";
-import { TIERS, tierForClaudeModel, toShare } from "../src/lib/modelTiers.js";
+import { TIERS, buildModelSeries, formatModelLabel, tierForClaudeModel, toShare } from "../src/lib/modelTiers.js";
 import { providerForRecord, savedWeightedCost, scActualWeightedCost } from "../src/lib/smartContext.js";
 
 describe("client provider catalog, tiers, and cost helpers", () => {
@@ -60,5 +60,31 @@ describe("client provider catalog, tiers, and cost helpers", () => {
     assert.equal(shared[0].Sonnet, 75);
     assert.equal(shared[0].DeepSeek, 25);
     assert.deepEqual(shared[0]._counts, { Sonnet: 3, DeepSeek: 1 });
+  });
+
+  it("formats exact model+version labels, assigns distinct series colors, and supports custom share keys", () => {
+    assert.equal(formatModelLabel("claude-sonnet-5-5"), "Sonnet 5.5");
+    assert.equal(formatModelLabel("claude-opus-5-5-20260101"), "Opus 5.5");
+    assert.equal(formatModelLabel("claude-fable-5-2"), "Fable 5.2");
+    assert.equal(formatModelLabel("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
+    assert.equal(formatModelLabel("gemini-4-neon-high"), "Gemini 4 Neon");
+    assert.equal(formatModelLabel("gemini-4-hydrogen-tiered-high"), "Gemini 4 Hydrogen (tiered)");
+    assert.equal(formatModelLabel("deepseek-flash"), "deepseek-flash");
+    assert.equal(formatModelLabel("gpt-6.2-sol"), "gpt-6.2-sol");
+    assert.equal(formatModelLabel("qwen3-coder-next:latest"), "qwen3-coder-next");
+    assert.equal(formatModelLabel("gemma4:12b"), "gemma4:12b");
+    assert.equal(formatModelLabel("<synthetic>", "Claude"), "Claude");
+
+    const series = buildModelSeries(["deepseek-flash", "Gemini 4 Neon", "Gemini 4 Hydrogen", "Sonnet 5.5", "Opus 5.5"]);
+    assert.deepEqual(
+      series.map((s) => s.key),
+      ["Opus 5.5", "Sonnet 5.5", "Gemini 4 Hydrogen", "Gemini 4 Neon", "deepseek-flash"],
+    );
+    assert.notEqual(series[2].color, series[3].color);
+
+    const custom = toShare([{ label: "1 PM", "Sonnet 5.5": 3, "deepseek-flash": 1 }], "share", ["Sonnet 5.5", "deepseek-flash"]);
+    assert.equal(custom[0]["Sonnet 5.5"], 75);
+    assert.equal(custom[0]["deepseek-flash"], 25);
+    assert.deepEqual(custom[0]._counts, { "Sonnet 5.5": 3, "deepseek-flash": 1 });
   });
 });

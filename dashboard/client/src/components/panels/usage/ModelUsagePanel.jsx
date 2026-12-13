@@ -4,6 +4,8 @@ import { useLiveSeries } from "../../../hooks/useLiveSeries";
 import { usePersistedState } from "../../../hooks/usePersistedState";
 import {
   TIERS,
+  buildModelSeries,
+  formatModelLabel,
   tierForClaudeModel,
   tierForCodexModel,
   tierForAntigravityModel,
@@ -16,6 +18,7 @@ import { ChartBox } from "../../shared/ChartBox";
 const BUCKET_MS = 30 * 60 * 1000;
 const WINDOW_BUCKETS = 16; // 8 hours, scrolls forward as time passes
 const MODES = ["share", "count"];
+const GRANULARITIES = ["model", "tier"];
 
 function bucketStart(ts) {
   return Math.floor(ts / BUCKET_MS) * BUCKET_MS;
@@ -32,6 +35,7 @@ export function ModelUsagePanel() {
   const deepseekRecords = useLiveSeries("/dashboard-api/deepseek-usage", "deepseek-usage", 20000);
   const ollamaRecords = useLiveSeries("/dashboard-api/ollama-requests", "ollama-request", 5000);
   const [mode, setMode] = usePersistedState("model-usage.mode", "share", MODES);
+  const [granularity, setGranularity] = usePersistedState("model-usage.granularity", "model", GRANULARITIES);
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -39,43 +43,26 @@ export function ModelUsagePanel() {
     return () => clearInterval(timer);
   }, []);
 
-  const chartData = useMemo(() => {
+  const { chartData, series } = useMemo(() => {
+    const windowStart = bucketStart(now) - (WINDOW_BUCKETS - 1) * BUCKET_MS;
     const buckets = new Map();
+    const seenKeys = new Set();
+    const useModel = granularity === "model";
 
-    for (const r of claudeRecords) {
-      const key = bucketStart(r.ts);
+    function add(ts, seriesKey) {
+      if (ts < windowStart) return;
+      const key = bucketStart(ts);
       const bucket = buckets.get(key) ?? {};
-      const tier = tierForClaudeModel(r.model);
-      bucket[tier] = (bucket[tier] ?? 0) + 1;
+      bucket[seriesKey] = (bucket[seriesKey] ?? 0) + 1;
       buckets.set(key, bucket);
+      seenKeys.add(seriesKey);
     }
-    for (const r of codexRecords) {
-      const key = bucketStart(r.ts);
-      const bucket = buckets.get(key) ?? {};
-      const tier = tierForCodexModel(r.model);
-      bucket[tier] = (bucket[tier] ?? 0) + 1;
-      buckets.set(key, bucket);
-    }
-    for (const r of antigravityRecords) {
-      const key = bucketStart(r.ts);
-      const bucket = buckets.get(key) ?? {};
-      const tier = tierForAntigravityModel(r.model);
-      bucket[tier] = (bucket[tier] ?? 0) + 1;
-      buckets.set(key, bucket);
-    }
-    for (const r of deepseekRecords) {
-      const key = bucketStart(r.ts);
-      const bucket = buckets.get(key) ?? {};
-      const tier = tierForDeepSeekModel(r.model);
-      bucket[tier] = (bucket[tier] ?? 0) + 1;
-      buckets.set(key, bucket);
-    }
-    for (const r of ollamaRecords) {
-      const key = bucketStart(r.ts);
-      const bucket = buckets.get(key) ?? {};
-      bucket.Ollama = (bucket.Ollama ?? 0) + 1;
-      buckets.set(key, bucket);
-    }
+
+    for (const r of claudeRecords) add(r.ts, useModel ? formatModelLabel(r.model, "Claude") : tierForClaudeModel(r.model));
+    for (const r of codexRecords) add(r.ts, useModel ? formatModelLabel(r.model, "Codex") : tierForCodexModel(r.model));
+    for (const r of antigravityRecords) add(r.ts, useModel ? formatModelLabel(r.model, "Antigravity") : tierForAntigravityModel(r.model));
+    for (const r of deepseekRecords) add(r.ts, useModel ? formatModelLabel(r.model, "deepseek-flash") : tierForDeepSeekModel(r.model));
+    for (const r of ollamaRecords) add(r.ts, useModel ? formatModelLabel(r.model, "Ollama") : "Ollama");
 
     const windowEnd = bucketStart(now);
     const rows = [];
@@ -83,11 +70,15 @@ export function ModelUsagePanel() {
       const key = windowEnd - i * BUCKET_MS;
       rows.push({ key, label: formatBucketLabel(key), ...(buckets.get(key) ?? {}) });
     }
-    return rows;
-  }, [claudeRecords, codexRecords, antigravityRecords, deepseekRecords, ollamaRecords, now]);
+    return {
+      chartData: rows,
+      series: useModel ? buildModelSeries(seenKeys) : TIERS,
+    };
+  }, [claudeRecords, codexRecords, antigravityRecords, deepseekRecords, ollamaRecords, granularity, now]);
 
-  const hasAnyData = chartData.some((row) => TIERS.some((t) => row[t.key] > 0));
-  const displayData = useMemo(() => toShare(chartData, mode), [chartData, mode]);
+  const seriesKeys = useMemo(() => series.map((s) => s.key), [series]);
+  const hasAnyData = chartData.some((row) => seriesKeys.some((k) => row[k] > 0));
+  const displayData = useMemo(() => toShare(chartData, mode, seriesKeys), [chartData, mode, seriesKeys]);
 
   return (
     <>
@@ -96,6 +87,12 @@ export function ModelUsagePanel() {
           Turns per 30-minute window over the last 8 hours across Claude Code, Codex, Antigravity, DeepSeek, and Ollama.
         </p>
         <div className="range-toggle">
+          <button className={granularity === "model" ? "active" : ""} onClick={() => setGranularity("model")}>
+            models
+          </button>
+          <button className={granularity === "tier" ? "active" : ""} onClick={() => setGranularity("tier")}>
+            tiers
+          </button>
           <button className={mode === "share" ? "active" : ""} onClick={() => setMode("share")}>
             share
           </button>
@@ -117,8 +114,8 @@ export function ModelUsagePanel() {
           />
           <Tooltip formatter={shareTooltip(mode)} />
           <Legend />
-          {TIERS.map((t) => (
-            <Bar key={t.key} dataKey={t.key} stackId="a" fill={t.color} name={t.key} isAnimationActive={false} />
+          {series.map((s) => (
+            <Bar key={s.key} dataKey={s.key} stackId="a" fill={s.color} name={s.key} isAnimationActive={false} />
           ))}
         </BarChart>
       </ChartBox>

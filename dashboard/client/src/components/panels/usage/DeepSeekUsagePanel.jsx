@@ -1,8 +1,12 @@
 import { useMemo } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, Legend, CartesianGrid } from "recharts";
 import { useLiveSeries } from "../../../hooks/useLiveSeries";
+import { usePersistedState } from "../../../hooks/usePersistedState";
 import { dayKey, formatCount } from "../../../lib/format";
+import { buildModelSeries, formatModelLabel } from "../../../lib/modelTiers";
 import { ChartBox } from "../../shared/ChartBox";
+
+const VIEWS = ["model", "tokens"];
 
 function rateForModel(model) {
   const m = (model || "").toLowerCase();
@@ -17,10 +21,13 @@ function rateForModel(model) {
 
 export function DeepSeekUsagePanel() {
   const records = useLiveSeries("/dashboard-api/deepseek-usage", "deepseek-usage", 200000);
+  const [view, setView] = usePersistedState("deepseek-usage.view", "model", VIEWS);
 
-  const { chartData, totals, byModel, estUsd } = useMemo(() => {
+  const { chartData, modelChartData, modelSeries, totals, byModel, estUsd } = useMemo(() => {
     const byDay = new Map();
+    const byDayModel = new Map();
     const modelMap = new Map();
+    const seenModels = new Set();
     const totals = { input: 0, cacheRead: 0, output: 0, turns: 0 };
     let estUsd = 0;
 
@@ -38,8 +45,14 @@ export function DeepSeekUsagePanel() {
       day.output += output;
       byDay.set(key, day);
 
+      const label = formatModelLabel(r.model, "deepseek-flash");
+      seenModels.add(label);
+      const dayModel = byDayModel.get(key) ?? { day: key };
+      dayModel[label] = (dayModel[label] ?? 0) + input + cacheRead + output;
+      byDayModel.set(key, dayModel);
+
       const modelName = r.model || "deepseek";
-      const m = modelMap.get(modelName) ?? { model: modelName, turns: 0, input: 0, cacheRead: 0, output: 0 };
+      const m = modelMap.get(modelName) ?? { model: modelName, label, turns: 0, input: 0, cacheRead: 0, output: 0 };
       m.turns += 1;
       m.input += input;
       m.cacheRead += cacheRead;
@@ -54,6 +67,8 @@ export function DeepSeekUsagePanel() {
 
     return {
       chartData: [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)),
+      modelChartData: [...byDayModel.values()].sort((a, b) => a.day.localeCompare(b.day)),
+      modelSeries: buildModelSeries(seenModels),
       totals,
       byModel: [...modelMap.values()].sort((a, b) => b.turns - a.turns),
       estUsd,
@@ -67,10 +82,20 @@ export function DeepSeekUsagePanel() {
 
   return (
     <>
-      <p className="muted">
-        Captured from Smart Context (<code>/deepseek/v1/messages</code> &amp; <code>/deepseek/v1/chat/completions</code>)
-        and DeepSeek turns in Claude Code transcripts.
-      </p>
+      <div className="panel-toolbar">
+        <p className="muted panel-desc">
+          Captured from Smart Context (<code>/deepseek/v1/messages</code> &amp; <code>/deepseek/v1/chat/completions</code>),
+          Claude Code transcripts, and Ensemble MCP (<code>~/.ensemble/calls.jsonl</code>).
+        </p>
+        <div className="range-toggle">
+          <button className={view === "model" ? "active" : ""} onClick={() => setView("model")}>
+            by model
+          </button>
+          <button className={view === "tokens" ? "active" : ""} onClick={() => setView("tokens")}>
+            by token
+          </button>
+        </div>
+      </div>
 
       <div className="stat-row">
         <div className="stat">
@@ -106,15 +131,23 @@ export function DeepSeekUsagePanel() {
 
       {chartData.length > 0 && (
         <ChartBox height={220}>
-          <BarChart data={chartData}>
+          <BarChart data={view === "model" ? modelChartData : chartData}>
             <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
             <XAxis dataKey="day" />
             <YAxis tickFormatter={formatCount} width={52} />
             <Tooltip formatter={(value) => Number(value).toLocaleString()} />
             <Legend />
-            <Bar dataKey="input" stackId="a" fill="var(--tier-deepseek)" name="Uncached input" isAnimationActive={false} />
-            <Bar dataKey="cacheRead" stackId="a" fill="var(--good)" name="Cache hit" isAnimationActive={false} />
-            <Bar dataKey="output" stackId="a" fill="var(--accent-2)" name="Output" isAnimationActive={false} />
+            {view === "model" ? (
+              modelSeries.map((s) => (
+                <Bar key={s.key} dataKey={s.key} stackId="a" fill={s.color} name={s.key} isAnimationActive={false} />
+              ))
+            ) : (
+              <>
+                <Bar dataKey="input" stackId="a" fill="var(--tier-deepseek)" name="Uncached input" isAnimationActive={false} />
+                <Bar dataKey="cacheRead" stackId="a" fill="var(--good)" name="Cache hit" isAnimationActive={false} />
+                <Bar dataKey="output" stackId="a" fill="var(--accent-2)" name="Output" isAnimationActive={false} />
+              </>
+            )}
           </BarChart>
         </ChartBox>
       )}
@@ -134,7 +167,7 @@ export function DeepSeekUsagePanel() {
             {byModel.map((m) => (
               <tr key={m.model}>
                 <td>
-                  <code>{m.model}</code>
+                  <code title={m.model}>{m.label}</code>
                 </td>
                 <td>{m.turns.toLocaleString()}</td>
                 <td>{formatCount(m.input)}</td>
