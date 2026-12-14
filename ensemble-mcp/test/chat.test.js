@@ -214,3 +214,219 @@ test('prepareFor returns a function for local and null for deepseek', () => {
   assert.equal(typeof prepareFor({ group: 'local' }), 'function');
   assert.equal(prepareFor({ group: 'deepseek' }), null);
 });
+
+// --- Streaming, output limits and the notes follow-up (DeepSeek thinking runs) ---
+
+const sse = (obj) => `data: ${JSON.stringify(obj)}\n\n`;
+const delta = (d, finish = null) => sse({ model: 'deepseek-flash', choices: [{ index: 0, delta: d, finish_reason: finish }] });
+const usageChunk = (u) => sse({ model: 'deepseek-flash', choices: [], usage: u });
+
+/** A fake server that streams replies[i] (a list of raw writes) to the i-th request. */
+function fakeStream(replies) {
+  const requests = [];
+  return listen((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', async () => {
+      requests.push({ body: JSON.parse(b) });
+      const writes = replies[Math.min(requests.length - 1, replies.length - 1)];
+      res.setHeader('content-type', 'text/event-stream');
+      for (const w of writes) {
+        res.write(w);
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      res.end();
+    });
+  }).then((s) => ({ ...s, requests }));
+}
+
+const streamDef = (port) => ({
+  id: 'deepseek', kind: 'chat', adapter: 'chat', group: 'deepseek', model: 'deepseek-flash',
+  baseUrls: [`http://127.0.0.1:${port}/v1`], maxTokens: 1000, stream: true, salvageOnLength: true,
+});
+const keyCtx = { keySources: { env: { DEEPSEEK_API_KEY: 'fake-key' }, registry: () => null } };
+
+test('streamed reply joins thinking and answer chunks, even split mid-line', async () => {
+  const answer = delta({ content: ' world' });
+  const { server, port, requests } = await fakeStream([[
+    ': keep-alive\n\n',
+    delta({ role: 'assistant', reasoning_content: 'let me ' }),
+    delta({ reasoning_content: 'think' }),
+    delta({ content: 'hello' }),
+    answer.slice(0, 15), answer.slice(15),
+    delta({}, 'stop'),
+    usageChunk({ prompt_tokens: 40, completion_tokens: 12, completion_tokens_details: { reasoning_tokens: 9 } }),
+    'data: [DONE]\n\n',
+  ]]);
+  try {
+    const r = await chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.equal(r.text, 'hello world');
+    assert.equal(r.finishReason, 'stop');
+    assert.equal(r.salvaged, false);
+    assert.equal(r.tokensIn, 40);
+    assert.equal(r.tokensOut, 12);
+    assert.equal(r.thinkingTokens, 9);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].body.stream, true);
+    assert.deepEqual(requests[0].body.stream_options, { include_usage: true });
+    assert.equal(requests[0].body.max_tokens, 1000);
+  } finally { server.close(); }
+});
+
+test('thinking that fills the output limit is turned into an answer from its notes', async () => {
+  const { server, port, requests } = await fakeStream([
+    [delta({ reasoning_content: 'checked resolve(); the save path drops X' }), delta({}, 'length'),
+      usageChunk({ prompt_tokens: 100, completion_tokens: 1000 })],
+    [delta({ content: '- story.ts:12 - X is lost on reload' }), delta({}, 'stop'),
+      usageChunk({ prompt_tokens: 150, completion_tokens: 20 })],
+  ]);
+  try {
+    const r = await chatRun(streamDef(port), { task: 'review this', cwd: tmpDir(), rolePrompt: 'be brief' }, keyCtx);
+    assert.equal(requests.length, 2);
+    const again = requests[1].body;
+    assert.deepEqual(again.thinking, { type: 'disabled' });
+    assert.equal(again.max_tokens, 16384);
+    assert.equal(again.messages[0].content, 'be brief');
+    assert.match(again.messages[1].content, /^review this[\s\S]*<notes>\nchecked resolve\(\); the save path drops X\n<\/notes>$/);
+    assert.match(r.text, /^\(deepseek spent its whole 1000-token output limit thinking[\s\S]*\n\n- story\.ts:12 - X is lost on reload$/);
+    assert.equal(r.salvaged, true);
+    assert.equal(r.finishReason, 'length');
+    assert.equal(r.tokensIn, 250);
+    assert.equal(r.tokensOut, 1020);
+    assert.ok(r.costUsd > 0);
+  } finally { server.close(); }
+});
+
+test('no answer even from the notes is an error, not a blank', async () => {
+  const { server, port, requests } = await fakeStream([
+    [delta({ reasoning_content: 'hmm' }), delta({}, 'length'), usageChunk({ prompt_tokens: 1, completion_tokens: 1000 })],
+    [delta({ content: '  ' }), delta({}, 'stop'), usageChunk({ prompt_tokens: 1, completion_tokens: 1 })],
+  ]);
+  try {
+    await assert.rejects(chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx), /spent its whole 1000-token output limit thinking and wrote no answer/);
+    assert.equal(requests.length, 2);
+  } finally { server.close(); }
+});
+
+test('an answer cut off by the limit is kept and marked', async () => {
+  const { server, port, requests } = await fakeStream([
+    [delta({ reasoning_content: 'ok' }), delta({ content: '- finding one' }), delta({}, 'length'),
+      usageChunk({ prompt_tokens: 1, completion_tokens: 1000 })],
+  ]);
+  try {
+    const r = await chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.equal(r.text, '- finding one\n\n[cut off: the reply reached its 1000-token output limit]');
+    assert.equal(r.salvaged, false);
+    assert.equal(requests.length, 1);
+  } finally { server.close(); }
+});
+
+test('without salvageOnLength, thinking cut off by the limit comes back marked as no answer', async () => {
+  const { server, port, requests } = await fakeStream([
+    [delta({ reasoning_content: 'still thinking' }), delta({}, 'length'), usageChunk({ prompt_tokens: 1, completion_tokens: 1000 })],
+  ]);
+  try {
+    const def = { ...streamDef(port), salvageOnLength: false };
+    const r = await chatRun(def, { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.equal(r.text, '(No answer: the reply reached its 1000-token output limit while still thinking. Its reasoning so far follows.)\n\nstill thinking');
+    assert.equal(requests.length, 1);
+  } finally { server.close(); }
+});
+
+test('hitting the limit with nothing at all is an error', async () => {
+  const { server, port } = await fakeStream([[delta({}, 'length'), usageChunk({ prompt_tokens: 1, completion_tokens: 1000 })]]);
+  try {
+    await assert.rejects(chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx), /hit its 1000-token output limit before writing an answer/);
+  } finally { server.close(); }
+});
+
+test('thinking still going at the deadline is cut, kept and answered from its notes', async () => {
+  const requests = [];
+  const { server, port } = await listen((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => {
+      requests.push(JSON.parse(b));
+      res.setHeader('content-type', 'text/event-stream');
+      if (requests.length === 1) {
+        res.write(delta({ reasoning_content: 'found the save bug' })); // then never finishes
+      } else {
+        res.end(delta({ content: '- the save bug' }) + delta({}, 'stop') + usageChunk({ prompt_tokens: 5, completion_tokens: 4 }));
+      }
+    });
+  });
+  try {
+    const r = await chatRun({ ...streamDef(port), thinkMs: 300 }, { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.equal(requests.length, 2);
+    assert.match(requests[1].messages.at(-1).content, /<notes>\nfound the save bug\n<\/notes>$/);
+    assert.match(r.text, /^\(deepseek spent its whole 0-second time limit thinking[\s\S]*- the save bug$/);
+    assert.equal(r.finishReason, 'deadline');
+    assert.equal(r.salvaged, true);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('an empty plain reply is an error, and plain agents send no limit or stream flag', async () => {
+  const requests = [];
+  const { server, port } = await listen((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => {
+      requests.push(JSON.parse(b));
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ model: 'm', choices: [{ message: { content: '' }, finish_reason: 'stop' }] }));
+    });
+  });
+  try {
+    await assert.rejects(chatRun(localDef([`http://127.0.0.1:${port}/v1`]), { task: 't', cwd: tmpDir() }, {}), /returned an empty answer \(finish_reason stop\)/);
+    assert.equal(requests[0].max_tokens, undefined);
+    assert.equal(requests[0].stream, undefined);
+  } finally { server.close(); }
+});
+
+test('a stream error event fails the run', async () => {
+  const { server, port } = await fakeStream([[sse({ error: { message: 'overloaded' } })]]);
+  try {
+    await assert.rejects(chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx), /stream error: .*overloaded/);
+  } finally { server.close(); }
+});
+
+test('a stream that stops before the reply finishes is an error', async () => {
+  const { server, port } = await fakeStream([[delta({ content: 'half an ans' })]]);
+  try {
+    await assert.rejects(chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx), /stream ended before the reply finished/);
+  } finally { server.close(); }
+});
+
+test('an event split over several data: lines is joined before parsing', async () => {
+  const json = JSON.stringify({ model: 'deepseek-flash', choices: [{ index: 0, delta: { content: 'joined' }, finish_reason: 'stop' }] }, null, 1);
+  const { server, port } = await fakeStream([[json.split('\n').map((l) => `data: ${l}\r\n`).join('') + '\r\n', 'data: [DONE]']]);
+  try {
+    const r = await chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.equal(r.text, 'joined');
+  } finally { server.close(); }
+});
+
+test('a notes follow-up that is itself cut off says so', async () => {
+  const { server, port } = await fakeStream([
+    [delta({ reasoning_content: 'notes' }), delta({}, 'length'), usageChunk({ prompt_tokens: 1, completion_tokens: 1000 })],
+    [delta({ content: '- one\n- tw' }), delta({}, 'length'), usageChunk({ prompt_tokens: 1, completion_tokens: 16384 })],
+  ]);
+  try {
+    const r = await chatRun(streamDef(port), { task: 't', cwd: tmpDir() }, keyCtx);
+    assert.match(r.text, /- one\n- tw\n\n\[cut off: the reply reached its 16384-token output limit\]$/);
+  } finally { server.close(); }
+});
+
+test('a cut-off plain reply with no usage does not print an unknown limit', async () => {
+  const { server, port } = await listen((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ model: 'm', choices: [{ message: { content: 'partial' }, finish_reason: 'length' }] }));
+    });
+  });
+  try {
+    const r = await chatRun(localDef([`http://127.0.0.1:${port}/v1`]), { task: 't', cwd: tmpDir() }, {});
+    assert.equal(r.text, 'partial\n\n[cut off: the reply reached its output limit]');
+  } finally { server.close(); }
+});

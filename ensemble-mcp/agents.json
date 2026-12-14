@@ -2,7 +2,7 @@
   { "id": "claude", "kind": "agent", "adapter": "claude", "group": "claude", "concurrency": 2, "model": "sonnet", "hostsMcp": true },
   { "id": "codex", "kind": "agent", "adapter": "codex", "group": "codex", "concurrency": 2, "hostsMcp": true },
   { "id": "local-agent", "kind": "agent", "adapter": "claude-local", "group": "local", "concurrency": 1, "model": "qwen3-coder-next:latest", "baseUrls": ["http://127.0.0.1:11436"], "hostsMcp": false },
-  { "id": "deepseek", "kind": "chat", "adapter": "chat", "group": "deepseek", "concurrency": 4, "model": "deepseek-flash", "baseUrls": ["https://api.deepseek.com/v1"], "hostsMcp": false },
+  { "id": "deepseek", "kind": "chat", "adapter": "chat", "group": "deepseek", "concurrency": 4, "model": "deepseek-flash", "baseUrls": ["https://api.deepseek.com/v1"], "maxTokens": 393216, "stream": true, "salvageOnLength": true, "runMs": 3000000, "hostsMcp": false },
   { "id": "deploy", "kind": "chat", "adapter": "chat", "group": "deploy", "concurrency": 4, "model": "zai-org/glm-5.3-flash", "apiKeyEnv": "DEPLOY_API_KEY", "baseUrls": ["https://api-cdn.deploy.com/api/v1", "https://api.deploy.com/api/v1"], "hostsMcp": false },
   { "id": "local-chat", "kind": "chat", "adapter": "chat", "group": "local", "concurrency": 1, "model": "qwen3-coder-next:latest", "baseUrls": ["http://localhost:4700/coder/v1", "http://127.0.0.1:11436/v1"], "hostsMcp": false }
 ]

@@ -78,9 +78,10 @@ export class JobManager {
       agentDef,
       prepare,
       run,
-      runMs: noLocks
+      // An agent may set its own runMs (DeepSeek can think for half an hour on a big diff).
+      runMs: agentDef.runMs ?? (noLocks
         ? 2 * Math.max(timeouts.run_ms ?? DEFAULT_RUN_MS, timeouts.run_local_ms ?? DEFAULT_RUN_LOCAL_MS)
-        : isLocal ? (timeouts.run_local_ms ?? DEFAULT_RUN_LOCAL_MS) : (timeouts.run_ms ?? DEFAULT_RUN_MS),
+        : isLocal ? (timeouts.run_local_ms ?? DEFAULT_RUN_LOCAL_MS) : (timeouts.run_ms ?? DEFAULT_RUN_MS)),
       noLocks,
       skipCwdLock,
       parentJobId: parentJobId ?? null,

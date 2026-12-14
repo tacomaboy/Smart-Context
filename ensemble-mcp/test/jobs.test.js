@@ -295,3 +295,15 @@ test('skipCwdLock edit job does not block a normal edit job on the same cwd', as
   release();
   assert.equal((await m.wait(orch.job_id, 3)).status, 'done');
 });
+
+test("an agent's own runMs replaces the global run timeout", async () => {
+  const m = makeManager({ timeouts: { run_ms: 150 } });
+  m.config.agents.a.runMs = 3000;
+  const slow = submit(m, async () => { await sleep(500); return { text: 'late', billing: 'subscription' }; });
+  assert.equal((await m.wait(slow.job_id, 5)).status, 'done');
+
+  const m2 = makeManager({ timeouts: { run_ms: 5000 } });
+  m2.config.agents.a.runMs = 150;
+  const stuck = submit(m2, () => new Promise(() => {}));
+  assert.equal((await m2.wait(stuck.job_id, 5)).status, 'timed_out');
+});
